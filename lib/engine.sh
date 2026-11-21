@@ -362,6 +362,23 @@ sbd_engine_logrotate_ready() {
     rc-service crond status >/dev/null 2>&1 || { _error '无法确认 crond 运行'; return 1; }
 }
 
+# 128 MB 档先暂停旧服务，避免候选核心校验与运行中的旧核心同时占满 cgroup。
+sbd_engine_prepare_candidate() {
+    local stage="$1" binary="$2" runtime="$3" dir="$4" paused=false rc=0
+    if [[ "$runtime" = running ]] && sbd_low_memory; then
+        sbd_snapshot "$dir" "$runtime" engine || { _error '低内存候选校验快照失败'; return 1; }
+        sbd_engine_stopped || { _error '候选校验前暂停服务失败'; return 1; }
+        paused=true
+        sbd_info '低内存主机：候选核心校验期间暂停服务'
+    fi
+    SBD_BINARY="$binary" sbd_prepare_config "$stage" || rc=$?
+    if [[ "$paused" = true ]] && ! sbd_service_restore running; then
+        _error '候选核心校验后旧服务未能恢复运行'
+        return 1
+    fi
+    return "$rc"
+}
+
 sbd_engine_commit_locked() {
     local candidate="$1" dir="$SBD_WORK/active" stage="$SBD_WORK/active/after"
     local backend runtime enabled service logrotate version asset old_revision content mode expected installed_version
@@ -378,9 +395,11 @@ sbd_engine_commit_locked() {
         ! old_revision=$(jq -er '.revision' "$SBD_STATE") || ! old_revision=$(sbd_integer "$old_revision" 0 999999998); then
         _error '候选版本或管理器状态不可读'; sbd_work_remove "$dir"; return 1
     fi
-    if ! SBD_BINARY="$candidate/engine/sing-box" sbd_prepare_config "$stage" ||
+    if ! sbd_engine_prepare_candidate "$stage" "$candidate/engine/sing-box" "$runtime" "$dir" ||
         [[ "$(cat "$stage/core-version")" != "$version" ]] || ! sbd_service_render "$backend" "$stage/service"; then
-        _error '候选核心、配置或服务定义验证失败'; sbd_work_remove "$dir"; return 1
+        _error '候选核心、配置或服务定义验证失败'
+        if [[ -f "$dir/journal.json" ]]; then sbd_apply_abort; else sbd_work_remove "$dir"; fi
+        return 1
     fi
     if [[ "$backend" = openrc ]]; then
         if ! sbd_logrotate_render "$stage/logrotate" || ! logrotate -d "$stage/logrotate" > "$stage/logrotate-check.log" 2>&1; then
@@ -390,7 +409,9 @@ sbd_engine_commit_locked() {
     content=$(jq --arg version "$version" --arg asset "$asset" --arg backend "$backend" --argjson revision "$((old_revision + 1))" \
         '. + {core_version:$version,core_asset:$asset,service_backend:$backend,revision:$revision}' "$SBD_STATE") || { _error '生成核心提交 state 失败'; sbd_work_remove "$dir"; return 1; }
     sbd_record_write "$stage/state.json" "$content" || { sbd_work_remove "$dir"; return 1; }
-    sbd_snapshot "$dir" "$runtime" engine || { _error '核心快照失败，未替换生产文件'; return 1; }
+    if [[ ! -f "$dir/journal.json" ]]; then
+        sbd_snapshot "$dir" "$runtime" engine || { _error '核心快照失败，未替换生产文件'; return 1; }
+    fi
     sbd_engine_stopped || { sbd_apply_abort; return 1; }
     mode=644; [[ "$backend" != openrc ]] || mode=755
     if ! sbd_directory_replace "$candidate/engine" engine ||

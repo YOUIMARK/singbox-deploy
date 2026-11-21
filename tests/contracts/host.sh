@@ -65,6 +65,24 @@ go_memlimit_contract() {
     printf '134217728\n' > "$cg/memory.max" || exit 1
     t_assert 'MemTotal 不可读时仍采用 cgroup 限制' test "$(sbd_go_memlimit_mb "$CASE_TMP/missing-meminfo" "$cg")" = 40
 }
+memory_pressure_contract() {
+    local mem="$CASE_TMP/meminfo" cg="$CASE_TMP/cgroup"
+    mkdir -p "$cg/memory" || exit 1
+
+    printf 'MemTotal: 131072 kB\n' > "$mem" || exit 1
+    t_assert '128 MB 识别为低内存' test "$(sbd_visible_memory_mb "$mem" "$cg")" = 128
+    t_run 0 sbd_low_memory "$mem" "$cg"
+
+    printf 'MemTotal: 262144 kB\n' > "$mem" || exit 1
+    t_assert '256 MB 不是低内存' test "$(sbd_visible_memory_mb "$mem" "$cg")" = 256
+    t_run 1 sbd_low_memory "$mem" "$cg"
+
+    printf '134217728\n' > "$cg/memory.max" || exit 1
+    t_assert 'cgroup 限额覆盖较高物理内存' test "$(sbd_visible_memory_mb "$mem" "$cg")" = 128
+    t_run 0 sbd_low_memory "$mem" "$cg"
+
+    t_assert '内存不可读时按 128 MB 档处理' test "$(sbd_visible_memory_mb "$CASE_TMP/missing-meminfo" "$CASE_TMP/missing-cgroup")" = 128
+}
 public_ip_fixture() {
     : > "$CASE_TMP/http-calls"
     curl() {
@@ -149,6 +167,7 @@ t_case '真实 Draft202012 依赖不可降级' draft_required
 t_case '安全下载要求 curl' curl_required
 t_case '安全下载限制初始与重定向协议' download_https_only
 t_case 'Go 软内存限制按物理内存与 cgroup 最小值计算' go_memlimit_contract
+t_case '低内存判定覆盖 cgroup 与不可读回退' memory_pressure_contract
 t_case '公网地址规范化、IPv6 回退与无效响应拒绝' public_ip_contract
 t_case '缺少 curl 时公网地址检测回退 wget' public_ip_wget_fallback
 t_finish

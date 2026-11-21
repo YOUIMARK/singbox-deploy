@@ -81,6 +81,43 @@ t_case '重启必须持续运行' restart_window
 t_case 'stop 成功不等于已停止' stop_verified
 t_case 'OpenRC 按自有进程判活，crashed 不报未知' openrc_states
 t_case '服务定义与官方 systemd/OpenRC 对齐' service_render_alignment
+candidate_validation_pause() {
+    service_fixture
+    : > "$CASE_TMP/actions"
+    sbd_low_memory() { return 0; }
+    sbd_snapshot() { printf 'snapshot\n' >> "$CASE_TMP/actions"; }
+    sbd_engine_stopped() { printf 'stop\n' >> "$CASE_TMP/actions"; }
+    sbd_prepare_config() { printf 'prepare %s\n' "${SBD_BINARY##*/}" >> "$CASE_TMP/actions"; return 0; }
+    sbd_service_restore() { printf 'restore %s\n' "$1" >> "$CASE_TMP/actions"; }
+    t_run 0 sbd_engine_prepare_candidate "$CASE_TMP/stage" "$CASE_TMP/candidate" running "$CASE_TMP/work"
+    t_assert '低内存候选校验先快照后暂停并恢复' test "$(tr '\n' ' ' < "$CASE_TMP/actions")" = 'snapshot stop prepare candidate restore running '
+}
+candidate_validation_failure_restores() {
+    service_fixture
+    : > "$CASE_TMP/actions"
+    sbd_low_memory() { return 0; }
+    sbd_snapshot() { printf 'snapshot\n' >> "$CASE_TMP/actions"; }
+    sbd_engine_stopped() { printf 'stop\n' >> "$CASE_TMP/actions"; }
+    sbd_prepare_config() { printf 'prepare\n' >> "$CASE_TMP/actions"; return 1; }
+    sbd_service_restore() { printf 'restore %s\n' "$1" >> "$CASE_TMP/actions"; }
+    t_run 1 sbd_engine_prepare_candidate "$CASE_TMP/stage" "$CASE_TMP/candidate" running "$CASE_TMP/work"
+    t_contains "$CASE_TMP/actions" 'snapshot'
+    t_contains "$CASE_TMP/actions" 'prepare'
+    t_contains "$CASE_TMP/actions" 'restore running'
+}
+candidate_validation_normal_memory() {
+    service_fixture
+    : > "$CASE_TMP/actions"
+    sbd_low_memory() { return 1; }
+    sbd_engine_stopped() { printf 'stop\n' >> "$CASE_TMP/actions"; }
+    sbd_prepare_config() { printf 'prepare\n' >> "$CASE_TMP/actions"; return 0; }
+    sbd_service_restore() { printf 'restore\n' >> "$CASE_TMP/actions"; }
+    t_run 0 sbd_engine_prepare_candidate "$CASE_TMP/stage" "$CASE_TMP/candidate" running "$CASE_TMP/work"
+    t_assert '正常内存不暂停服务' test "$(cat "$CASE_TMP/actions")" = prepare
+}
+t_case '低内存候选校验会暂停并恢复服务' candidate_validation_pause
+t_case '候选校验失败也恢复旧服务' candidate_validation_failure_restores
+t_case '正常内存候选校验不暂停服务' candidate_validation_normal_memory
 control_fixture() {
     service_fixture
     cp -- "$ROOT/tests/fixtures/valid.json" "$SBD_CONFIG" || exit 1

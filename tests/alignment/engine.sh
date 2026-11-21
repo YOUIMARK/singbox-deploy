@@ -169,6 +169,30 @@ kill_recover() {
     t_run 0 sbd_recover
     e_old
 }
+low_memory_upgrade() {
+    e_fixture
+    printf 'running\n' > "$CASE_TMP/runtime" || exit 1
+    printf 'enabled\n' > "$CASE_TMP/enabled" || exit 1
+    sbd_low_memory() { return 0; }
+    t_run 0 sbd_engine_commit "$CASE_TMP/candidate"
+    t_contains "$CASE_TMP/actions" stop
+    t_contains "$CASE_TMP/actions" restart
+    t_contains "$SBD_BIN_DIR/libcronet.so" new-runtime-library
+    t_assert '低内存升级后服务恢复运行' test "$(cat "$CASE_TMP/runtime")" = running
+}
+low_memory_kill_recover() {
+    e_fixture
+    printf 'running\n' > "$CASE_TMP/runtime" || exit 1
+    printf 'enabled\n' > "$CASE_TMP/enabled" || exit 1
+    sbd_low_memory() { return 0; }
+    sbd_prepare_config() { kill -KILL "$BASHPID"; }
+    t_run 137 sbd_engine_commit "$CASE_TMP/candidate"
+    unset -f sbd_prepare_config
+    t_assert '低内存暂停前已写恢复快照' test -s "$SBD_WORK/active/journal.json"
+    t_run 0 sbd_recover
+    e_old
+    t_assert '低内存暂停中断后运行态恢复' test "$(cat "$CASE_TMP/runtime")" = running
+}
 logrotate_ready_contract() {
     e_fixture
     mkdir -p "$CASE_TMP/bin" "$CASE_TMP/etc" || exit 1
@@ -215,5 +239,7 @@ t_case '首次核心安装自启但保持停止' fresh_install
 t_case '核心文件缺失时使用候选核心保留单配置重装' keep_reinstall
 t_case '运行升级停止后再启动验证' running_upgrade
 t_case '核心提交 SIGKILL 后自动恢复' kill_recover
+t_case '低内存升级成功路径' low_memory_upgrade
+t_case '低内存暂停校验 SIGKILL 后可恢复' low_memory_kill_recover
 t_case 'OpenRC 基础服务缺失时修复包文件并启动日志依赖' logrotate_ready_contract
 t_finish

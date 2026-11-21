@@ -69,12 +69,10 @@ sbd_arch() {
     esac
 }
 
-# 计算 sing-box 的 Go 运行时软内存限制（MiB）。
-# 以系统可见内存和 cgroup v1/v2 限制中的最小值为准；128 MB 档只给 Go
-# 保留约 40 MiB，其余留给内核、TLS、socket 缓冲和其他进程。
-sbd_go_memlimit_mb() {
+# 计算系统可见内存（MiB）：取物理内存与 cgroup v1/v2 限制中的最小值。
+sbd_visible_memory_mb() {
     local meminfo="${1:-/proc/meminfo}" cgroup_root="${2:-/sys/fs/cgroup}"
-    local total_mb=0 value candidate limit file
+    local total_mb=0 value candidate file
     total_mb=$(awk '/^MemTotal:/{print int($2 / 1024); exit}' "$meminfo" 2>/dev/null) || total_mb=0
     [[ "$total_mb" =~ ^[0-9]+$ ]] || total_mb=0
 
@@ -90,6 +88,14 @@ sbd_go_memlimit_mb() {
 
     # 只读 /proc 不可用时按最小常见容器档处理，避免退化为无限制。
     (( total_mb > 0 )) || total_mb=128
+    printf '%s\n' "$total_mb"
+}
+
+# 计算 sing-box 的 Go 运行时软内存限制（MiB）。
+# 128 MB 档只给 Go 保留约 40 MiB，其余留给内核、TLS、socket 缓冲和其他进程。
+sbd_go_memlimit_mb() {
+    local total_mb limit
+    total_mb=$(sbd_visible_memory_mb "$@") || return 1
     if (( total_mb <= 128 )); then
         limit=$((total_mb * 5 / 16))
     elif (( total_mb <= 256 )); then
@@ -101,6 +107,13 @@ sbd_go_memlimit_mb() {
     fi
     (( limit >= 32 )) || limit=32
     printf '%s\n' "$limit"
+}
+
+# 核心更新会让旧服务与候选核心同时驻留；128 MB 档需要先腾出内存。
+sbd_low_memory() {
+    local total_mb
+    total_mb=$(sbd_visible_memory_mb "$@") || return 1
+    (( total_mb <= 128 ))
 }
 
 sbd_dependencies() {
