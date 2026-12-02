@@ -22,6 +22,7 @@ STRATEGIES = {
     "ipv6_only": "仅 IPv6",
 }
 PORTS = {"udp": 53, "tcp": 53, "tls": 853, "https": 443, "quic": 853}
+IP_DOH_HINT = "local DNS 会被覆盖，域名 DoH 无法解析自身域名"
 PRESET_TAGS = {
     "local": "system",
     "https://223.5.5.5/dns-query": "alidns",
@@ -117,140 +118,73 @@ def parse_address(address):
     return value
 
 
-LEGACY_PRESET_FORMS = {
-    "alidns": (dict(parse_address("https://dns.alidns.com/dns-query"), domain_resolver="system"),),
-    "dnspod": (dict(parse_address("https://doh.pub/dns-query"), domain_resolver="system"),),
-    "cloudflare": (dict(parse_address("https://cloudflare-dns.com/dns-query"), domain_resolver="system"),),
-    "google": (dict(parse_address("https://dns.google/dns-query"), domain_resolver="system"),),
-}
-def ensure_server(config, registry, value, fixed_tag=None):
-    servers = policy.array(config, "dns_servers")
-    if fixed_tag:
-        found = [server for server in servers if server.get("tag") == fixed_tag]
-        if found:
-            if len(found) == 1:
-                existing = {k: v for k, v in found[0].items() if k != "tag"}
-                if existing == value:
-                    return fixed_tag
-                # 旧域名预设切换为 IP DoH 时原地替换，保留 tag 与既有引用。
-                if existing in LEGACY_PRESET_FORMS.get(fixed_tag, ()):
-                    policy.edit(config, registry, {
-                        "area": "dns_servers", "action": "replace", "id": fixed_tag,
-                        "value": dict(value, tag=fixed_tag),
-                    })
-                    return fixed_tag
-            raise ValueError(f"预设 tag {fixed_tag} 已被不同配置占用；请先在 config.json 中处理，不会覆盖")
-        policy.edit(config, registry, {
-            "area": "dns_servers", "action": "add", "id": fixed_tag, "value": dict(value, tag=fixed_tag),
-        })
-        return fixed_tag
-    # 同配置复用；不同配置即使占用生成的 tag 也不接管、不覆盖。
-    for server in servers:
-        if server.get("tag") and {k: v for k, v in server.items() if k != "tag"} == value:
-            return server["tag"]
-    digest = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:12]
-    base = "dns.quick." + digest
-    occupied = {server.get("tag") for server in servers} | {
-        rec["id"] for rec in policy.records(registry, "dns_servers")
-    }
-    tag, suffix = base, 1
-    while tag in occupied:
-        tag = f"{base}.{suffix}"
-        suffix += 1
-    policy.edit(config, registry, {
-        "area": "dns_servers", "action": "add", "id": tag, "value": dict(value, tag=tag),
-    })
-    return tag
-
-
 def addresses(value):
     raw = value.replace("，", ",").replace("、", ",").replace("；", ",")
     values = [item.strip() for item in raw.split(",")]
     if not all(values) or len(set(values)) != len(values):
-        raise ValueError("DNS 地址不能为空或重复；多个地址请用逗号分隔（中英文均可）")
+        raise ValueError("DNS 地址不能为空或重复；多个地址请用逗号或分号分隔（中英文均可）")
     for item in values:
         parse_address(item)
     return values
 
 
-def remove_default_race(config, registry):
-    owned = policy.records(registry, "dns_rules")
-    if not any(rec.get("group") == RACE_GROUP for rec in owned):
-        # 旧配置可能仍是旧版默认竞速组；按原样识别后整体删除。
-        expected = race_rules(["cloudflare", "quad9", "controld"])
-        rules = config.get("dns", {}).get("rules", [])
-        indexes = race_indexes(rules, expected)
-        if indexes is not None:
-            occupied = {rec["index"]: rec for rec in owned}
-            grouped, extra = [], []
-            for offset, (index, rule) in enumerate(zip(indexes, expected)):
-                rec = occupied.get(index)
-                if rec is None:
-                    extra.append({"id": f"{RACE_GROUP}.{offset}", "index": index,
-                                  "group": RACE_GROUP, "expected": rule})
-                elif rec.get("expected") == rule:
-                    grouped.append(rec)
-                else:
-                    grouped = None
-                    break
-            if grouped is not None:
-                owned.extend(extra)
-                for rec in grouped:
-                    rec["group"] = RACE_GROUP
-    if any(rec.get("group") == RACE_GROUP for rec in owned):
-        policy.edit(config, registry, {"area": "dns_rules", "action": "delete_group", "id": RACE_GROUP})
+def custom_addresses(value):
+    parsed = []
+    for item in addresses(value):
+        server = parse_address(item)
+        if server.get("type") != "https" or policy.is_domain(server.get("server", "")):
+            raise ValueError("自定义 DNS 只支持 IP DoH（https://IP/...）；" + IP_DOH_HINT)
+        parsed.append(server)
+    return parsed
 
 
-def server_referenced(config, tag):
-    candidate = copy.deepcopy(config)
-    dns = candidate.setdefault("dns", {})
-    dns["servers"] = [server for server in dns.get("servers", []) if server.get("tag") != tag]
-    try:
-        policy.references(candidate)
-    except ValueError:
-        return True
-    return False
+def retarget_resolvers(value, selected, target):
+    if isinstance(value, dict):
+        for key in list(value):
+            child = value[key]
+            if key in ("domain_resolver", "default_domain_resolver"):
+                tag = policy.resolver_tag(child)
+                if tag and tag not in selected:
+                    value[key] = dict(child, server=target) if isinstance(child, dict) else target
+                continue
+            if key == "server" and value.get("action") == "resolve":
+                tags = policy.tags(child)
+                if tags:
+                    updated = []
+                    for tag in tags:
+                        new_tag = tag if tag in selected else target
+                        if new_tag not in updated:
+                            updated.append(new_tag)
+                    value[key] = updated[0] if len(updated) == 1 else updated
+                continue
+            retarget_resolvers(child, selected, target)
+    elif isinstance(value, list):
+        for child in value:
+            retarget_resolvers(child, selected, target)
 
 
-def removable_server(server, default_servers, managed):
-    return server in default_servers or server.get("tag") in managed
+def clear_area(config, registry, area):
+    values = policy.array(config, area)
+    while values:
+        owned = policy.records(registry, area)
+        if owned:
+            policy.edit(config, registry, {"area": area, "action": "delete", "id": owned[0]["id"]})
+        else:
+            values.clear()
 
 
-def retarget_ntp(config, selected, default_servers, managed):
-    ntp = config.get("ntp")
-    if not isinstance(ntp, dict):
-        return
-    current = ntp.get("domain_resolver")
-    tag = policy.resolver_tag(current)
-    if not tag or tag in selected:
-        return
-    servers = {server.get("tag"): server for server in policy.array(config, "dns_servers")}
-    server = servers.get(tag)
-    if server is None or not removable_server(server, default_servers, managed):
-        return
-    ntp["domain_resolver"] = dict(current, server=selected[0]) if isinstance(current, dict) else selected[0]
+def custom_rules(tags):
+    return race_rules(tags) + [{"server": tags[0], "speculative": True}]
 
 
-def remove_unused_servers(config, registry, selected, default_servers, managed):
-    removed = []
-    while True:
-        candidates = [
-            server for server in policy.array(config, "dns_servers")
-            if server.get("tag") and server["tag"] not in selected
-            and not server_referenced(config, server["tag"])
-            and removable_server(server, default_servers, managed)
-        ]
-        if not candidates:
-            break
-        for server in candidates:
-            tag = server["tag"]
-            if any(rec["id"] == tag for rec in policy.records(registry, "dns_servers")):
-                policy.edit(config, registry, {"area": "dns_servers", "action": "delete", "id": tag})
-            else:
-                policy.array(config, "dns_servers").remove(server)
-            if tag not in removed:
-                removed.append(tag)
-    return removed
+def generated_tag(value, used):
+    digest = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:12]
+    base = "dns.quick." + digest
+    tag, suffix = base, 1
+    while tag in used:
+        tag = f"{base}.{suffix}"
+        suffix += 1
+    return tag
 
 
 # resolve 动作自身的参数；Rule 的其余字段都是匹配条件（sing-box 1.14 Schema 共 45 个），
@@ -306,21 +240,32 @@ def switch(config, registry, address):
     policy.align(config, registry)
     if address == "default":
         raise ValueError("默认 DoH 竞速已移除，请选择具体 DNS 上游")
-    selected = addresses(address)
-    tags = []
-    for item in selected:
+    chosen, used = [], set()
+    for item in addresses(address):
         value = parse_address(item)
-        if value.get("server") and policy.is_domain(value["server"]):
-            # 独立本地解析器不依赖正在切换的默认上游，避免 bootstrap 自引用。
-            value["domain_resolver"] = ensure_server(config, registry, {"type": "local"})
-        tags.append(ensure_server(config, registry, value, PRESET_TAGS.get(item)))
-    if len(set(tags)) != len(tags):
-        raise ValueError("竞速上游不能重复")
-    remove_default_race(config, registry)
-    config.setdefault("dns", {})["final"] = tags[0]
+        if value.get("type") != "local" and (
+            value.get("type") != "https" or policy.is_domain(value.get("server", ""))
+        ):
+            raise ValueError("预设切换只支持 local 或 IP DoH（https://IP/...）；" + IP_DOH_HINT)
+        tag = PRESET_TAGS.get(item) or generated_tag(value, used)
+        if tag in used:
+            continue
+        chosen.append((tag, value))
+        used.add(tag)
+    tags = [tag for tag, _ in chosen]
+    target = tags[0]
+    retarget_resolvers(config, set(tags), target)
+    dns = config.setdefault("dns", {})
+    dns["final"] = target
     route = config.setdefault("route", {})
     old = route.get("default_domain_resolver")
-    route["default_domain_resolver"] = dict(old, server=tags[0]) if isinstance(old, dict) else tags[0]
+    route["default_domain_resolver"] = dict(old, server=target) if isinstance(old, dict) else target
+    clear_area(config, registry, "dns_rules")
+    clear_area(config, registry, "dns_servers")
+    for tag, value in chosen:
+        policy.edit(config, registry, {
+            "area": "dns_servers", "action": "add", "id": tag, "value": dict(value, tag=tag),
+        })
     if len(tags) > 1:
         for index, rule in enumerate(race_rules(tags)):
             policy.edit(config, registry, {"area": "dns_rules", "action": "add", "id": f"{RACE_GROUP}.{index}",
@@ -329,17 +274,50 @@ def switch(config, registry, address):
         if not has_global_resolve_rule(route.get("rules", [])):
             policy.edit(config, registry, {"area": "route_rules", "action": "add", "id": "dns.default.resolve",
                                           "value": {"action": "resolve"}, "position": 0})
-    default_servers = policy.array(default_config(), "dns_servers")
-    managed = {rec["id"] for rec in policy.records(registry, "dns_servers") if not rec.get("external")}
-    retarget_ntp(config, tags, default_servers, managed)
-    removed = remove_unused_servers(config, registry, set(tags), default_servers, managed)
     policy.references(config)
-    return removed
+    return []
+
+
+def switch_custom(config, registry, address):
+    selected = custom_addresses(address)
+    policy.align(config, registry)
+    tags = [f"custom_dns{index:02d}" for index in range(1, len(selected) + 1)]
+    target = tags[0]
+    retarget_resolvers(config, set(tags), target)
+    dns = config.setdefault("dns", {})
+    dns["final"] = target
+    route = config.setdefault("route", {})
+    old = route.get("default_domain_resolver")
+    route["default_domain_resolver"] = dict(old, server=target) if isinstance(old, dict) else target
+    clear_area(config, registry, "dns_rules")
+    clear_area(config, registry, "dns_servers")
+    for tag, value in zip(tags, selected):
+        policy.edit(config, registry, {
+            "area": "dns_servers", "action": "add", "id": tag, "value": dict(value, tag=tag),
+        })
+    for index, rule in enumerate(custom_rules(tags)):
+        policy.edit(config, registry, {
+            "area": "dns_rules", "action": "add", "id": f"{RACE_GROUP}.{index}",
+            "group": RACE_GROUP, "value": rule,
+        })
+    if len(tags) > 1 and not has_global_resolve_rule(route.get("rules", [])):
+        policy.edit(config, registry, {
+            "area": "route_rules", "action": "add", "id": "dns.default.resolve",
+            "value": {"action": "resolve"}, "position": 0,
+        })
+    policy.references(config)
+    return []
 
 
 def unchanged(config, registry, address):
     candidate = copy.deepcopy(config)
     switch(candidate, copy.deepcopy(registry), address)
+    return candidate == config
+
+
+def unchanged_custom(config, registry, address):
+    candidate = copy.deepcopy(config)
+    switch_custom(candidate, copy.deepcopy(registry), address)
     return candidate == config
 
 
@@ -385,6 +363,8 @@ def main():
         if command == "parse":
             parsed = [parse_address(item) for item in addresses(sys.argv[2])]
             result = parsed[0] if len(parsed) == 1 else parsed
+        elif command == "custom-parse":
+            result = custom_addresses(sys.argv[2])
         elif command == "summary":
             with open(sys.argv[2], encoding="utf-8") as stream:
                 result = summary(json.load(stream))
@@ -396,6 +376,14 @@ def main():
                 registry = json.load(stream)
             removed = switch(config, registry, address)
             result = {"config": config, "registry": registry, "removed": removed}
+        elif command == "switch-custom":
+            stage, address = sys.argv[2:4]
+            with open(stage + "/config.json", encoding="utf-8") as stream:
+                config = json.load(stream)
+            with open(stage + "/registry.json", encoding="utf-8") as stream:
+                registry = json.load(stream)
+            removed = switch_custom(config, registry, address)
+            result = {"config": config, "registry": registry, "removed": removed}
         elif command == "unchanged":
             config_path, registry_path, address = sys.argv[2:5]
             with open(config_path, encoding="utf-8") as stream:
@@ -403,6 +391,13 @@ def main():
             with open(registry_path, encoding="utf-8") as stream:
                 registry = json.load(stream)
             result = {"unchanged": unchanged(config, registry, address)}
+        elif command == "unchanged-custom":
+            config_path, registry_path, address = sys.argv[2:5]
+            with open(config_path, encoding="utf-8") as stream:
+                config = json.load(stream)
+            with open(registry_path, encoding="utf-8") as stream:
+                registry = json.load(stream)
+            result = {"unchanged": unchanged_custom(config, registry, address)}
         else:
             raise ValueError("未知 DNS 操作")
         print(json.dumps(result, ensure_ascii=False))

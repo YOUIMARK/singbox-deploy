@@ -36,7 +36,7 @@ dns_rules_contract() {
 }
 race_contract() {
     t_policy_seed
-    t_run 0 sbd_apply sbd_resolver_switch 'local,https://dns.example.com/dns-query'
+    t_run 0 sbd_apply sbd_resolver_switch 'local,https://1.1.1.1/dns-query'
     t_assert '多上游切换生成原生 evaluate 与 NOERROR/NXDOMAIN 竞速' jq -e '
         (.dns.rules|length==6)
         and ([.dns.rules[]|select(.action=="evaluate")]|length==2)
