@@ -256,7 +256,7 @@ cloudflare_contract() {
     local protocol value
     for protocol in quic http2; do
         t_policy_seed
-        t_patch_config '.route.rules += [{ip_is_private:true,action:"reject"}]'
+        t_patch_config '.route.rules += [{ip_is_private:true,action:"reject",method:"drop"}]'
         t_prepare_live
         value=$(jq --arg protocol "$protocol" '.protocol=$protocol' "$ROOT/tests/fixtures/inbound-cloudflared.json") || exit 1
         t_run 0 sbd_apply sbd_peer_change connectors add cf-fixture "$value"
@@ -285,7 +285,7 @@ cloudflare_defaults_contract() {
     t_run 0 sbd_apply sbd_route_defaults
     t_assert '已有 Tunnel 补齐默认规则时自动放行且不复制' jq -e '
         .route.rules[3]=={inbound:"cf-fixture",outbound:"direct"}
-        and .route.rules[4]=={ip_is_private:true,action:"reject"}
+        and .route.rules[4]=={ip_is_private:true,action:"reject",method:"drop"}
         and (.route.rules|length)==6' "$SBD_CONFIG"
     t_run 0 sbd_apply sbd_peer_change connectors delete cf-fixture
     t_assert '删除隧道同步清理默认规则中的自动例外' jq -e '
@@ -295,7 +295,7 @@ cloudflare_defaults_contract() {
 cloudflare_manual_route_contract() {
     t_policy_seed
     t_peer_add cloudflared
-    t_patch_config '.route.rules=[{inbound:["cf-fixture"],outbound:"direct"},{ip_is_private:true,action:"reject"}]'
+    t_patch_config '.route.rules=[{inbound:["cf-fixture"],outbound:"direct"},{ip_is_private:true,action:"reject",method:"drop"}]'
     t_prepare_live
     local value
     value=$(cat "$ROOT/tests/fixtures/inbound-cloudflared.json") || exit 1

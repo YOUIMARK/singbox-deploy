@@ -735,7 +735,7 @@ sbd_route_defaults() {
 
 sbd_rule_defaults_prompt() {
     local rc
-    sbd_info '默认规则：sniff 嗅探、DNS 流量交给内置 DNS、resolve 域名解析、按规则集 reject drop、拒绝私网地址'
+    sbd_info '默认规则：sniff 嗅探、DNS 流量交给内置 DNS、resolve 域名解析、私网与规则集 reject drop'
     sbd_info '只补齐缺失的默认规则；已有自定义路由规则保留'
     rc=0; sbd_policy_confirm || rc=$?
     [[ "$rc" != 2 ]] || return 2
