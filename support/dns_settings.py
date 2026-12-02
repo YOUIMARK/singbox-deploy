@@ -24,13 +24,10 @@ STRATEGIES = {
 PORTS = {"udp": 53, "tcp": 53, "tls": 853, "https": 443, "quic": 853}
 PRESET_TAGS = {
     "local": "system",
-    "https://dns.alidns.com/dns-query": "alidns",
-    "https://doh.pub/dns-query": "dnspod",
+    "https://223.5.5.5/dns-query": "alidns",
+    "https://1.12.12.12/dns-query": "dnspod",
     "https://1.1.1.1/dns-query": "cloudflare",
-    "https://cloudflare-dns.com/dns-query": "cloudflare",
-    "https://dns.quad9.net/dns-query": "quad9",
-    "https://freedns.controld.com/p0": "controld",
-    "https://dns.google/dns-query": "google",
+    "https://8.8.8.8/dns-query": "google",
 }
 RACE_GROUP = "dns.default.race"
 
@@ -120,21 +117,27 @@ def parse_address(address):
     return value
 
 
+LEGACY_PRESET_FORMS = {
+    "alidns": (dict(parse_address("https://dns.alidns.com/dns-query"), domain_resolver="system"),),
+    "dnspod": (dict(parse_address("https://doh.pub/dns-query"), domain_resolver="system"),),
+    "cloudflare": (dict(parse_address("https://cloudflare-dns.com/dns-query"), domain_resolver="system"),),
+    "google": (dict(parse_address("https://dns.google/dns-query"), domain_resolver="system"),),
+}
 def ensure_server(config, registry, value, fixed_tag=None):
     servers = policy.array(config, "dns_servers")
     if fixed_tag:
         found = [server for server in servers if server.get("tag") == fixed_tag]
         if found:
-            if len(found) == 1 and {k: v for k, v in found[0].items() if k != "tag"} == value:
-                return fixed_tag
-            # Cloudflare 的 IP 与域名两种预设形态是同一提供商，不改写已有对象或引用。
-            if fixed_tag == "cloudflare" and len(found) == 1:
-                forms = (
-                    dict(parse_address("https://1.1.1.1/dns-query")),
-                    dict(parse_address("https://cloudflare-dns.com/dns-query"), domain_resolver="system"),
-                )
+            if len(found) == 1:
                 existing = {k: v for k, v in found[0].items() if k != "tag"}
-                if existing in forms and value in forms:
+                if existing == value:
+                    return fixed_tag
+                # 旧域名预设切换为 IP DoH 时原地替换，保留 tag 与既有引用。
+                if existing in LEGACY_PRESET_FORMS.get(fixed_tag, ()):
+                    policy.edit(config, registry, {
+                        "area": "dns_servers", "action": "replace", "id": fixed_tag,
+                        "value": dict(value, tag=fixed_tag),
+                    })
                     return fixed_tag
             raise ValueError(f"预设 tag {fixed_tag} 已被不同配置占用；请先在 config.json 中处理，不会覆盖")
         policy.edit(config, registry, {
@@ -173,8 +176,8 @@ def addresses(value):
 def remove_default_race(config, registry):
     owned = policy.records(registry, "dns_rules")
     if not any(rec.get("group") == RACE_GROUP for rec in owned):
-        # 核心首次安装仅发布配置；首次切换时识别本包原样生成的默认组。
-        expected = default_config()["dns"]["rules"]
+        # 旧配置可能仍是旧版默认竞速组；按原样识别后整体删除。
+        expected = race_rules(["cloudflare", "quad9", "controld"])
         rules = config.get("dns", {}).get("rules", [])
         indexes = race_indexes(rules, expected)
         if indexes is not None:
@@ -209,16 +212,33 @@ def server_referenced(config, tag):
     return False
 
 
-def remove_unused_servers(config, registry, selected):
+def removable_server(server, default_servers, managed):
+    return server in default_servers or server.get("tag") in managed
+
+
+def retarget_ntp(config, selected, default_servers, managed):
+    ntp = config.get("ntp")
+    if not isinstance(ntp, dict):
+        return
+    current = ntp.get("domain_resolver")
+    tag = policy.resolver_tag(current)
+    if not tag or tag in selected:
+        return
+    servers = {server.get("tag"): server for server in policy.array(config, "dns_servers")}
+    server = servers.get(tag)
+    if server is None or not removable_server(server, default_servers, managed):
+        return
+    ntp["domain_resolver"] = dict(current, server=selected[0]) if isinstance(current, dict) else selected[0]
+
+
+def remove_unused_servers(config, registry, selected, default_servers, managed):
     removed = []
-    default_servers = default_config()["dns"]["servers"]
     while True:
-        managed = {rec["id"] for rec in policy.records(registry, "dns_servers") if not rec.get("external")}
         candidates = [
             server for server in policy.array(config, "dns_servers")
-            if server.get("tag") and server["tag"] != "system" and server["tag"] not in selected
+            if server.get("tag") and server["tag"] not in selected
             and not server_referenced(config, server["tag"])
-            and (server in default_servers or server["tag"] in managed)
+            and removable_server(server, default_servers, managed)
         ]
         if not candidates:
             break
@@ -284,9 +304,9 @@ def has_global_resolve_rule(rules):
 
 def switch(config, registry, address):
     policy.align(config, registry)
-    selected = addresses(address) if address != "default" else [
-        server_address(server) for server in default_config()["dns"]["servers"] if server["type"] == "https"
-    ]
+    if address == "default":
+        raise ValueError("默认 DoH 竞速已移除，请选择具体 DNS 上游")
+    selected = addresses(address)
     tags = []
     for item in selected:
         value = parse_address(item)
@@ -309,7 +329,10 @@ def switch(config, registry, address):
         if not has_global_resolve_rule(route.get("rules", [])):
             policy.edit(config, registry, {"area": "route_rules", "action": "add", "id": "dns.default.resolve",
                                           "value": {"action": "resolve"}, "position": 0})
-    removed = remove_unused_servers(config, registry, set(tags))
+    default_servers = policy.array(default_config(), "dns_servers")
+    managed = {rec["id"] for rec in policy.records(registry, "dns_servers") if not rec.get("external")}
+    retarget_ntp(config, tags, default_servers, managed)
+    removed = remove_unused_servers(config, registry, set(tags), default_servers, managed)
     policy.references(config)
     return removed
 

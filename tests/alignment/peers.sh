@@ -73,7 +73,7 @@ warp_menu() {
         (.endpoints[0] | .tag=="warp" and .type=="wireguard"
             and .address==["172.16.0.2/32","2606:4700:110:8a36::2/128"]
             and (.domain_resolver|not))
-        and .route.default_domain_resolver=="cloudflare"' "$SBD_CONFIG"
+        and .route.default_domain_resolver=="system"' "$SBD_CONFIG"
 }
 wireguard_menu() {
     t_fresh
@@ -89,7 +89,7 @@ wireguard_menu() {
     t_assert 'WireGuard 菜单填写 MTU/Keepalive、字段与原生默认 DNS' jq -e '
         .endpoints[0]|.tag=="menu-wg" and .address=="10.0.0.2/24"
         and .mtu==1420 and .peers[0].persistent_keepalive_interval==25
-        and .domain_resolver=="cloudflare"' "$SBD_CONFIG"
+        and .domain_resolver=="system"' "$SBD_CONFIG"
 }
 wireguard_single_address_list() {
     t_policy_seed

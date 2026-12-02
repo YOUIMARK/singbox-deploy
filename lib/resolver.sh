@@ -44,17 +44,16 @@ sbd_resolver_unchanged() {
 }
 
 sbd_resolver_summary() {
-    local config="$SBD_CONFIG" report address strategy race
+    local config="$SBD_CONFIG" report address strategy
     if [[ ! -f "$config" ]]; then
         printf '  '; sbd_ui_status_field '当前 DNS: 未创建配置'; printf '\n'
         printf '  '; sbd_ui_status_field '解析策略: 未设置'; printf '\n'
         return 0
     fi
     report=$(python3 -I "$SBD_APP/support/dns_settings.py" summary "$config") || return 1
-    address=$(jq -er .address <<< "$report") && strategy=$(jq -er .strategy <<< "$report") && race=$(jq -er .race <<< "$report") || return 1
+    address=$(jq -er .address <<< "$report") && strategy=$(jq -er .strategy <<< "$report") || return 1
     printf '  '; sbd_ui_status_field "当前 DNS: $address"; printf '\n'
     printf '  '; sbd_ui_status_field "解析策略: $strategy"; printf '\n'
-    printf '  '; sbd_ui_status_field "上游竞速: $race"; printf '\n'
 }
 
 sbd_resolver_menu() {
@@ -63,23 +62,25 @@ sbd_resolver_menu() {
         sbd_ui_begin 'DNS 设置'
         sbd_resolver_summary || _error 'DNS 摘要读取失败，请检查完整配置'
         printf '\n'
-        sbd_ui_options '[1] 系统 DNS' '[2] 阿里 DNS（DoH）' '[3] 腾讯 DNSPod（DoH）' '[4] Cloudflare（DoH）' \
-            '[5] Google（DoH）' '[6] 自定义 DNS（多个自动竞速）' '[7] 修改解析策略' '[8] 查看完整配置' '[9] 恢复默认 DoH 竞速' '[0] 返回'
+        sbd_ui_options '[1] 系统 DNS（local）' '[2] 阿里 DoH（223.5.5.5）' '[3] 腾讯 DNSPod DoH（1.12.12.12）' \
+            '[4] Cloudflare DoH（1.1.1.1）' '[5] Google DoH（8.8.8.8）' '[6] 自定义 DNS' \
+            '[7] 修改解析策略' '[8] 查看完整配置' '[0] 返回'
         sbd_config_hint
         page="$SBD_UI_PAGE"
-        sbd_read_integer '请选择' 0 9 || return 0; choice="$SBD_REPLY"
+        sbd_read_integer '请选择' 0 8 || return 0; choice="$SBD_REPLY"
         case "$choice" in
             0) return 0 ;;
             1) address=local ;;
-            2) address=https://dns.alidns.com/dns-query ;;
-            3) address=https://doh.pub/dns-query ;;
-            4) address=https://cloudflare-dns.com/dns-query ;;
-            5) address=https://dns.google/dns-query ;;
+            2) address=https://223.5.5.5/dns-query ;;
+            3) address=https://1.12.12.12/dns-query ;;
+            4) address=https://1.1.1.1/dns-query ;;
+            5) address=https://8.8.8.8/dns-query ;;
             6)
-                sbd_info '支持 local、IP 或完整 DNS URL；多个地址用英文逗号分隔，自动竞速；留空取消'
+                sbd_info '支持 local、IP 或完整 DNS URL；留空取消'
                 while true; do
                     sbd_read_optional 'DNS 地址（留空取消）' || return 0; address="$SBD_REPLY"
                     [[ -n "$address" ]] || break
+                    if [[ "$address" == *[,，、；]* ]]; then _error '只支持单个 DNS 地址'; continue; fi
                     if python3 -I "$SBD_APP/support/dns_settings.py" parse "$address" >/dev/null; then break; fi
                 done
                 [[ -n "$address" ]] || continue ;;
@@ -97,18 +98,12 @@ sbd_resolver_menu() {
                 if [[ ! -f "$config" ]]; then sbd_info '尚未创建配置，以下为新配置默认值'; config="$SBD_APP/presets/base.json"; fi
                 jq '{dns,default_domain_resolver:.route.default_domain_resolver}' "$config" || { _error '读取 DNS 配置失败'; return 1; }
                 sbd_ui_pause "$page"; continue ;;
-            9) address=default ;;
         esac
-        if [[ "$address" = default ]]; then
-            sbd_info '使用 Cloudflare、Quad9、Control D 三个直连 DoH，并开启原生竞速'
-        else
-            sbd_info "使用 DNS: $address；一个上游单独使用，多个上游自动竞速"
-        fi
-        sbd_info '未选中且未被引用的内置或已登记上游会清理；其他上游保留'
+        sbd_info "使用 DNS: $address；将替代当前默认上游"
+        sbd_info '未选中且未被引用的系统 DNS 或已登记上游会清理；其他上游保留'
         if sbd_resolver_unchanged "$address" >/dev/null 2>&1 && sbd_check_config >/dev/null 2>&1; then
             case "$address" in
                 local) label='系统 DNS' ;;
-                default) label='默认 DoH 竞速' ;;
                 *) label="$address" ;;
             esac
             sbd_info "当前已是 $label；config.json 无需修改"
