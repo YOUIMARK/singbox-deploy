@@ -89,18 +89,15 @@ vision_rotate() {
     t_assert '密钥重建但保留 Vision' jq -e --arg old "$old" '.nodes[0].client|.tls.reality.public_key!=$old and .flow=="xtls-rprx-vision"' "$SBD_REGISTRY"
     t_run 0 t_classic_uri
 }
-drift_contract() {
+rebuild_syncs_manual_change() {
     t_seed
     t_entry_add vmess_ws
-    local original expression
-    original=$(cat "$SBD_CONFIG") || exit 1
-    for expression in '.inbounds[0].users[0].uuid="69e480fd-5918-468c-b730-7c7b8fa81b8b"' '.inbounds[0].transport.path="/changed"' '.inbounds[0].users[0].alterId=1' '.inbounds[0].transport.max_early_data=2048' '.inbounds[0].transport.early_data_header_name="X"'; do
-        jq "$expression" <<< "$original" > "$CASE_TMP/drift" || exit 1
-        cp "$CASE_TMP/drift" "$SBD_CONFIG" || exit 1
-        t_entry_save
-        t_run 1 sbd_apply sbd_export_rebuild "$NODE_ID" strict
-        t_entry_unchanged
-    done
+    local id="$NODE_ID"
+    t_patch_config '.inbounds[0].users[0].uuid="69e480fd-5918-468c-b730-7c7b8fa81b8b" | .inbounds[0].transport.path="/changed"'
+    t_run 0 sbd_apply sbd_export_rebuild
+    t_assert '重建同步手工 UUID' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.uuid=="69e480fd-5918-468c-b730-7c7b8fa81b8b"' "$SBD_REGISTRY"
+    t_assert '重建同步手工 WS 路径' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.transport.path=="/changed"' "$SBD_REGISTRY"
+    t_assert '导出的客户端 JSON 使用新路径' jq -e '.outbounds[0].transport.path=="/changed"' "$SBD_EXPORTS/$id.json"
 }
 preserve_ws() {
     t_seed
@@ -116,6 +113,6 @@ t_case '监听端口新 tag 冲突追加序号' listen_tag_collision
 t_case 'CDN 节点改回源端口保留前端分享端口' cdn_listen_keeps_frontend_port
 t_case '三种 UUID 配置档真实认证更新' uuid_edits
 t_case 'VLESS Reality 重新生成密钥并保留 Vision' vision_rotate
-t_case 'VMess UUID/路径/AEAD/early data 漂移拒绝' drift_contract
+t_case 'VMess 手工 UUID/路径通过重建同步到链接' rebuild_syncs_manual_change
 t_case '节点编辑保留合法 WS 响应头与自定义出口' preserve_ws
 t_finish

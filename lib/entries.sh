@@ -257,50 +257,6 @@ sbd_entry_tunnel_remove() {
     sbd_record_write "$stage/config.json" "$content" || return 1
 }
 
-sbd_entry_tunnel_align() {
-    local stage="$1" node="$2" scope="${3:-all}" mode id tag main_tag port sni group
-    [[ "$scope" = all ]] || return 0
-    mode=$(jq -r '.reality_mode // "direct"' "$node") || return 1
-    case "$mode" in
-        direct) return 0 ;;
-        tunnel) ;;
-        *) _error '节点 Reality 模式元数据无效'; return 1 ;;
-    esac
-    id=$(sbd_entry_text "$node" .id 节点ID) || return 1
-    tag=$(sbd_entry_text "$node" .tunnel_tag Tunnel入站) || return 1
-    main_tag=$(sbd_entry_text "$node" .inbound_tag inbound标识) || return 1
-    port=$(jq -er '.tunnel_port | select(type=="number" and floor==. and .>=1 and .<=65535)' "$node") ||
-        { _error 'Tunnel 端口元数据无效'; return 1; }
-    sni=$(sbd_entry_text "$node" .client.tls.server_name SNI) || return 1
-    group=$(sbd_entry_tunnel_group "$id") || return 1
-    jq -e --arg tag "$tag" --argjson port "$port" --arg sni "$sni" '
-        [.inbounds[]? | select(.tag==$tag)] as $in |
-        ($in|length)==1 and
-        ($in[0].type=="direct" and $in[0].listen=="127.0.0.1" and $in[0].listen_port==$port and
-         $in[0].network=="tcp" and $in[0].override_address==$sni and $in[0].override_port==443)
-    ' "$stage/config.json" >/dev/null || { _error 'Tunnel 辅助入站或回源目标发生漂移'; return 1; }
-    jq -e --arg tag "$main_tag" --argjson port "$port" '
-        [.inbounds[]? | select(.tag==$tag)] as $in |
-        ($in|length)==1 and $in[0].tls.enabled==true and $in[0].tls.reality.enabled==true and
-        $in[0].tls.reality.handshake.server=="127.0.0.1" and $in[0].tls.reality.handshake.server_port==$port
-    ' "$stage/config.json" >/dev/null || { _error 'Reality handshake 未指向 Tunnel 辅助入站'; return 1; }
-    jq -e --arg tag "$tag" --arg sni "$sni" '
-        def hit($tag): (.inbound // []) | if type=="array" then index($tag)!=null else .==$tag end;
-        def tunnel_hit: (.inbound // []) | if type=="array" then any(.[]; startswith("reality-tunnel-")) else startswith("reality-tunnel-") end;
-        def domain_is($sni): (.domain // []) | if type=="array" then .==[$sni] else .==$sni end;
-        [.route.rules[]? | select(hit($tag))] as $rules |
-        [(.route.rules // []) | to_entries[] | select(.value|hit($tag)) | .key] as $positions |
-        [(.route.rules // []) | to_entries[] | select((.value|hit($tag))|not) | select((.value|tunnel_hit)|not) |
-            select((.value.action // "") == "resolve" or (.value.action // "") == "reject") | .key] as $blockers |
-        ($rules|length)==2 and
-        any($rules[]; domain_is($sni) and ((.action // "route")=="route") and .outbound=="direct") and
-        any($rules[]; (.domain // null)==null and .action=="reject") and
-        (($blockers|min // null) as $blocker | $blocker==null or ($positions|max) < $blocker)
-    ' "$stage/config.json" >/dev/null || { _error 'Tunnel 路由白名单规则发生漂移'; return 1; }
-    jq -e --arg group "$group" '[.policy.route_rules[]? | select(.group==$group)] | length==2' "$stage/registry.json" >/dev/null ||
-        { _error 'Tunnel 路由规则登记缺失，请删除后重建节点'; return 1; }
-}
-
 sbd_entry_cert_sha() (
     set -o pipefail
     openssl x509 -in "$1" -outform DER | openssl dgst -sha256 -r | awk '{print $1}' || { _error '证书 SHA-256 生成失败'; return 1; }
@@ -416,80 +372,6 @@ sbd_entry_tls() {
 sbd_entry_lookup() {
     local stage="$1" id="$2"
     jq -ce --arg id "$id" '[.nodes[] | select(.id==$id)] | select(length==1) | .[0]' "$stage/registry.json" > "$stage/entry-node.json" || { _error '未找到唯一节点元数据'; return 1; }
-}
-
-# 校验 inbound 与 registry 事实一致；delete 只核对身份，replace_tls 允许替换旧证书但仍先核对身份。
-sbd_entry_align() {
-    local stage="$1" node="$2" scope="${3:-all}" profile kind id expected value key public sha cert provider
-    profile=$(sbd_entry_text "$node" .profile 配置档) || return 1
-    case "$profile" in
-        hysteria2|anytls|anyreality) ;;
-        shadowsocks|vmess_ws|vless_ws|vless_reality)
-            sbd_entry_align_classic "$stage" "$node" "$scope" || return 1
-            sbd_entry_tunnel_align "$stage" "$node" "$scope"
-            return $?
-            ;;
-        *) _error '未知托管配置档'; return 1 ;;
-    esac
-    jq -ce --slurpfile node "$node" '[.inbounds[]? | select(.tag==$node[0].inbound_tag)] | select(length==1) | .[0]' "$stage/config.json" > "$stage/entry-inbound.json" || { _error '节点 inbound 缺失或重复'; return 1; }
-    if ! jq -e --arg scope "$scope" --slurpfile node "$node" '
-        .type==$node[0].client.type and (.users|length==1) and .users[0].password==$node[0].client.password and
-        (if $scope=="delete" then true else .tls.enabled==true and $node[0].client.tls.enabled==true and
-        (if .type=="hysteria2" then (.obfs // null)==($node[0].client.obfs // null) and
-            (.bbr_profile // "standard")==($node[0].client.bbr_profile // "standard") and
-            (if .ignore_client_bandwidth==true then
-                (((.up_mbps // 0)>0 or (.down_mbps // 0)>0)==(($node[0].client.up_mbps // 0)>0 and ($node[0].client.down_mbps // 0)>0))
-             else true end) else true end) end)
-    ' "$stage/entry-inbound.json" >/dev/null; then _error '节点认证、TLS、混淆或带宽策略与元数据不一致，请先显式协调'; return 1; fi
-    # 删除核对身份和存活引用，不要求即将移除的过期/损坏证书仍能加载。
-    [[ "$scope" != delete ]] || return 0
-    jq -e '(.tls.client_authentication // "no")=="no" and ((.tls.ech.enabled // false)|not)' "$stage/entry-inbound.json" >/dev/null || { _error '此节点附带未登记的 TLS 客户端认证或 ECH，无法完整重建客户端资料'; return 1; }
-    sbd_entry_tunnel_align "$stage" "$node" "$scope" || return 1
-    # 明确更换 TLS 时允许替换已过期/轮换的旧来源，但不绕过节点身份与认证核对。
-    [[ "$scope" != replace_tls ]] || return 0
-    kind=$(sbd_entry_text "$node" .tls_source.kind TLS来源) || return 1
-    case "$kind" in
-        reality)
-            key=$(sbd_entry_text "$stage/entry-inbound.json" .tls.reality.private_key Reality私钥) || return 1
-            public=$(sbd_entry_public_key "$key" "$stage") || return 1
-            jq -e --arg public "$public" --slurpfile node "$node" '
-                .tls.reality.enabled==true and .tls.server_name==$node[0].client.tls.server_name and
-                ($node[0].client.tls.reality.public_key==$public) and $node[0].client.tls.reality.enabled==true and
-                ((.tls.reality.short_id|if type=="array" then . else [.] end)|index($node[0].client.tls.reality.short_id)!=null)
-            ' "$stage/entry-inbound.json" >/dev/null || { _error 'Reality 密钥、SNI 或 short_id 与元数据不一致'; return 1; }
-            ;;
-        certificate|provider)
-            id=$(sbd_entry_text "$node" .tls_source.id TLS标识) || return 1
-            expected=$(sbd_tls_server "$stage" "$kind" "$id") || return 1
-            jq -e --argjson expected "$expected" '.tls | contains($expected) and ((.reality.enabled // false)|not)' "$stage/entry-inbound.json" >/dev/null || { _error '服务端 TLS 来源发生漂移'; return 1; }
-            if [[ "$kind" = certificate ]]; then
-                jq -e '(.tls|has("certificate_provider") or has("certificate") or has("key"))|not' "$stage/entry-inbound.json" >/dev/null || { _error '证书来源与其他 TLS 凭据混用，请先协调'; return 1; }
-                expected=$(sbd_tls_client "$stage" "$id" "$(jq -r '.tls_source.trust' "$node")") || return 1
-                jq -e --argjson expected "$expected" '.client.tls | contains($expected)' "$node" >/dev/null || { _error '客户端证书信任发生漂移'; return 1; }
-                cert=$(jq -er --arg id "$id" '.tls.certificates[]|select(.id==$id)|.certificate_path' "$stage/registry.json") || return 1
-                if [[ "$profile" = hysteria2 ]]; then
-                    openssl x509 -in "$cert" -noout -text > "$stage/certificate-info" || { _error '证书算法读取失败'; return 1; }
-                    if grep -q 'Public Key Algorithm: ED25519' "$stage/certificate-info"; then
-                        _error '当前 Hysteria2 模板使用 Chrome QUIC，不能搭配 Ed25519 证书，请选择 RSA/ECDSA 证书'; return 1
-                    fi
-                fi
-                if jq -e '.tls_source.trust=="pin" or .tls_source.trust=="certificate"' "$node" >/dev/null; then
-                    sha=$(sbd_entry_cert_sha "$cert") || return 1
-                    [[ "$(jq -r '.share.certificate_sha256' "$node")" = "$sha" ]] || { _error '分享证书指纹缺失或与当前证书不一致'; return 1; }
-                fi
-            else
-                jq -e '(.tls|has("certificate_path") or has("key_path") or has("certificate") or has("key"))|not' "$stage/entry-inbound.json" >/dev/null || { _error 'provider 与其他 TLS 凭据混用，请先协调'; return 1; }
-                value=$(sbd_entry_text "$node" .tls_source.server_name SNI) || return 1
-                [[ "$(jq -r '.client.tls.server_name' "$node")" = "$value" ]] || { _error 'provider SNI 与客户端资料不一致'; return 1; }
-                provider=$(jq -c --arg id "$id" '.certificate_providers[]|select(.tag==$id)' "$stage/config.json") || return 1
-                sbd_entry_provider_name "$value" <<< "$provider" || return 1
-                if [[ "$profile" = hysteria2 && "$(jq -r '.key_type // "p256"' <<< "$provider")" = ed25519 ]]; then
-                    _error '当前 Hysteria2 模板不能搭配 Ed25519 ACME provider，请选择 P-256/RSA 来源'; return 1
-                fi
-            fi
-            ;;
-        *) _error '未知节点 TLS 来源'; return 1 ;;
-    esac
 }
 
 sbd_entry_uuid() {
@@ -621,106 +503,19 @@ sbd_entry_create_classic() {
     fi
     content=$(jq --slurpfile node "$stage/entry-node.json" '.nodes += $node' "$stage/registry.json") || return 1
     sbd_record_write "$stage/registry.json" "$content" || return 1
-    sbd_export_rebuild "$stage" "$id" strict
+    sbd_export_rebuild "$stage" "$id"
 }
 
-# 以当前 config.json 为服务端事实，重新生成已漂移节点的客户端事实；只处理显式指定的节点。
-sbd_entry_reconcile() {
-    local stage="$1" id="$2" node tag facts content client profile type server port
+# 以当前 config.json 为服务端事实，刷新单个节点的客户端资料与分享数据。
+sbd_entry_sync() {
+    local stage="$1" id="$2" node tag server port facts
     sbd_entry_lookup "$stage" "$id" || return 1
     node="$stage/entry-node.json"
-    jq -e '(.stale // false)==true or (.stale_reason|type=="string")' "$node" >/dev/null || return 0
     tag=$(sbd_entry_text "$node" .inbound_tag inbound标识) || return 1
-    profile=$(sbd_entry_text "$node" .profile 配置档) || return 1
-    jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/reconcile-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
-    type=$(jq -r '.type' "$stage/reconcile-inbound.json") || return 1
     server=$(jq -r '.client.server' "$node") && port=$(jq -r '.client.server_port' "$node") || return 1
-    facts=$(jq -n --arg name "$(jq -r '.name' "$node")" --arg server "$server" --argjson port "$port" --arg server_name "$(jq -r '.client.tls.server_name // empty' "$node")" --arg trust "$(jq -r '.tls_source.trust // "system"' "$node")" --arg short "$(jq -r '.client.tls.reality.short_id // empty' "$node")" --argjson cdn "$(jq -c '.ingress // {}' "$node")" --argjson options "$(jq -c '{up_mbps: (.client.up_mbps // null), down_mbps: (.client.down_mbps // null)}' "$node")" --argjson utls "$(jq -c '.client.tls.utls // {}' "$node")" --argjson ports "$(jq -c '.client.server_ports // []' "$node")" \
-        '{name:$name,server:$server,server_port:$port,server_name:$server_name,trust:$trust,short_id:$short,cdn:$cdn,client_options:($options|with_entries(select(.value!=null))),utls:$utls,server_ports:$ports}') || return 1
-    # 协调只复用 adopt 的事实回灌；导出由协调入口统一重建一次，避免暂存目录重入。
-    SBD_RECONCILE_ID=''
-    sbd_entry_adopt "$stage" "$tag" "$facts" "$id" 'no-export' || return 1
-    SBD_RECONCILE_ID="$id"
-}
-
-sbd_entry_reconcile_all() {
-    local stage="$1" id targets='' rc=0 failed='' count=0
-    while IFS= read -r id; do
-        [[ -n "$id" ]] || continue
-        count=$((count+1))
-        targets="${targets:+$targets,}$id"
-        if ! sbd_entry_reconcile "$stage" "$id"; then
-            failed="$failed $id"
-            rc=1
-        fi
-    done < <(jq -r '.nodes[]|select((.stale // false)==true or (.stale_reason|type=="string"))|.id' "$stage/registry.json") || return 1
-    [[ -z "$failed" ]] || { _error "以下节点未能按当前配置协调，登记与旧导出保持不变:$failed"; return 1; }
-    [[ "$count" != 0 ]] || sbd_info '没有待协调节点'
-    # 协调产出的节点必须通过严格校验；其余节点仍按隔离规则处理，不能被“待协调”标记掩盖。
-    sbd_export_rebuild "$stage" "$targets" strict
-}
-
-sbd_entry_reconcile_prompt() {
-    local count ids answer
-    count=$(jq -r '[.nodes[]|select((.stale // false)==true)]|length' "$SBD_REGISTRY") || return 1
-    [[ "$count" != 0 ]] || { sbd_info '没有待协调节点；当前登记与已提交配置一致'; return 0; }
-    ids=$(jq -r '.nodes[]|select((.stale // false)==true)|"  \(.name) (\(.id))\(if .stale_reason then "  - "+.stale_reason else "" end)"' "$SBD_REGISTRY") || return 1
-    printf '[信息] 以下节点的登记事实与当前 config.json 不一致：\n%s\n' "$ids"
-    sbd_read_required '按当前配置重新协调这些节点并重建导出？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
-    sbd_apply sbd_entry_reconcile_all || return 1
-    sbd_success '待协调节点已按当前配置回灌；未验证外网连通'
-    sbd_service_after_change || sbd_info '登记已更新，但服务尚未运行；按上方提示处理后客户端才能连接'
-}
-
-sbd_entry_align_classic() {
-    local stage="$1" node="$2" scope="$3" profile public key method password content tag
-    profile=$(sbd_entry_text "$node" .profile 配置档) || return 1
-    jq -ce --slurpfile node "$node" '[.inbounds[]? | select(.tag==$node[0].inbound_tag)] | select(length==1) | .[0]' "$stage/config.json" > "$stage/entry-inbound.json" || { _error '节点 inbound 缺失或重复'; return 1; }
-    if [[ "$profile" = shadowsocks ]]; then
-        jq -e --slurpfile node "$node" '.type=="shadowsocks" and .password==$node[0].client.password and ((.users // [])|length==0) and ((.destinations // [])|length==0)' "$stage/entry-inbound.json" >/dev/null || { _error 'Shadowsocks 身份或单用户结构不一致'; return 1; }
-        [[ "$scope" != delete ]] || return 0
-        method=$(sbd_entry_text "$node" .client.method 算法) && password=$(sbd_entry_text "$node" .client.password 密码) || return 1
-        sbd_entry_ss_key "$method" <<< "$password" || return 1
-        jq -e --slurpfile node "$node" '.method==$node[0].client.method and (.network // "both")==($node[0].client.network // "both")' "$stage/entry-inbound.json" >/dev/null || { _error 'Shadowsocks 算法或监听网络发生漂移'; return 1; }
-        return 0
-    fi
-    jq -e --slurpfile node "$node" '.type==$node[0].client.type and (.users|length==1) and .users[0].uuid==$node[0].client.uuid' "$stage/entry-inbound.json" >/dev/null || { _error 'UUID 或原生协议与元数据不一致'; return 1; }
-    [[ "$scope" != delete ]] || return 0
-    if [[ "$profile" = *_ws ]]; then
-        sbd_entry_cdn "$(jq -c '.ingress + {path:.client.transport.path}' "$node")" || return 1
-        # 升级前的 CDN WS 节点没有接收头键：仅在完全缺省时按默认补齐；
-        # 已写入其他值的漂移仍交给下方严格校验拒绝。
-        if jq -e '(has("tls")|not) and .transport.type=="ws" and
-            (.transport|has("early_data_header_name")|not) and (.transport.max_early_data // 0)==0
-        ' "$stage/entry-inbound.json" >/dev/null; then
-            tag=$(sbd_entry_text "$node" .inbound_tag inbound标识) || return 1
-            content=$(jq --arg tag "$tag" --arg early_header "$SBD_WS_EARLY_DATA_HEADER" '
-                (.inbounds[]|select(.tag==$tag)|.transport.early_data_header_name)=$early_header
-            ' "$stage/config.json") || return 1
-            sbd_record_write "$stage/config.json" "$content" || return 1
-            jq -ce --slurpfile node "$node" '[.inbounds[]? | select(.tag==$node[0].inbound_tag)] | select(length==1) | .[0]' "$stage/config.json" > "$stage/entry-inbound.json" || { _error '节点 inbound 缺失或重复'; return 1; }
-        fi
-        jq -e --arg early_header "$SBD_WS_EARLY_DATA_HEADER" --slurpfile node "$node" '
-            (has("tls")|not) and .transport.type=="ws" and .transport.path==$node[0].client.transport.path and
-            $node[0].client.transport.type=="ws" and $node[0].client.tls.enabled==true and
-            $node[0].client.tls.server_name==$node[0].ingress.host and $node[0].client.transport.headers.Host==$node[0].ingress.host and
-            ((.transport.headers.Host // .transport.headers.host // "")=="") and
-            (.transport.max_early_data // 0)==0 and .transport.early_data_header_name==$early_header and
-            (if .type=="vmess" then (.users[0].alterId // 0)==0 and ($node[0].client.alter_id // 0)==0 and $node[0].client.security=="auto"
-             else (.users[0].flow // "")=="" and ($node[0].client.flow // "")=="" end)
-        ' "$stage/entry-inbound.json" >/dev/null || { _error 'CDN WS 早期数据头、回源、Host/SNI、路径或 AEAD/flow 发生漂移'; return 1; }
-    else
-        jq -e '(.tls.client_authentication // "no")=="no" and ((.tls.ech.enabled // false)|not)' "$stage/entry-inbound.json" >/dev/null || { _error '此节点附带未登记的客户端认证或 ECH'; return 1; }
-        jq -e --slurpfile node "$node" '.users[0].flow=="xtls-rprx-vision" and $node[0].client.flow=="xtls-rprx-vision" and
-            (has("transport")|not) and ($node[0].client|has("transport")|not)' "$stage/entry-inbound.json" >/dev/null || { _error 'VLESS Reality Vision 或原生 TCP 配置发生漂移'; return 1; }
-        [[ "$scope" != replace_tls ]] || return 0
-        key=$(sbd_entry_text "$stage/entry-inbound.json" .tls.reality.private_key Reality私钥) || return 1
-        public=$(sbd_entry_public_key "$key" "$stage") || return 1
-        jq -e --arg public "$public" --slurpfile node "$node" '.tls.enabled==true and .tls.reality.enabled==true and
-            .tls.server_name==$node[0].client.tls.server_name and $node[0].client.tls.reality.public_key==$public and
-            ((.tls.reality.short_id|if type=="array" then . else [.] end)|index($node[0].client.tls.reality.short_id)!=null)' "$stage/entry-inbound.json" >/dev/null || { _error 'VLESS Reality 密钥、SNI 或 short_id 发生漂移'; return 1; }
-    fi
+    facts=$(jq -n --arg name "$(jq -r '.name' "$node")" --arg server "$server" --argjson port "$port" --arg server_name "$(jq -r '.client.tls.server_name // empty' "$node")" --arg trust "$(jq -r '.tls_source.trust // "system"' "$node")" --arg short "$(jq -r '.client.tls.reality.short_id // empty' "$node")" --argjson cdn "$(jq -c '.ingress // {}' "$node")" --argjson options "$(jq -c '{up_mbps: (.client.up_mbps // null), down_mbps: (.client.down_mbps // null)}' "$node")" --argjson utls "$(jq -c '.client.tls.utls // {}' "$node")" --argjson ports "$(jq -c '.client.server_ports // []' "$node")" --arg reality_mode "$(jq -r '.reality_mode // "direct"' "$node")" --arg tunnel_tag "$(jq -r '.tunnel_tag // empty' "$node")" --argjson tunnel_port "$(jq -c '.tunnel_port // null' "$node")" \
+        '{name:$name,server:$server,server_port:$port,server_name:$server_name,trust:$trust,short_id:$short,cdn:$cdn,client_options:($options|with_entries(select(.value!=null))),utls:$utls,server_ports:$ports,reality_mode:$reality_mode,tunnel_tag:$tunnel_tag,tunnel_port:$tunnel_port}') || return 1
+    sbd_entry_sync_apply "$stage" "$tag" "$facts" "$id"
 }
 
 sbd_entry_create() {
@@ -783,20 +578,15 @@ sbd_entry_create() {
     fi
     content=$(jq --slurpfile node "$stage/entry-node.json" '.nodes += $node' "$stage/registry.json") || return 1
     sbd_record_write "$stage/registry.json" "$content" || return 1
-    sbd_export_rebuild "$stage" "$id" strict
+    sbd_export_rebuild "$stage" "$id"
 }
 
 sbd_entry_change() {
-    local stage="$1" id="$2" action="$3" value="$4" content tag new_tag='' source tls sni scope=all profile reality_mode=''
-    case "$action" in tls) scope=replace_tls ;; delete) scope=delete ;; esac
+    local stage="$1" id="$2" action="$3" value="$4" content tag new_tag='' source tls sni profile reality_mode='' listen_value
     sbd_entry_lookup "$stage" "$id" || return 1
     profile=$(sbd_entry_text "$stage/entry-node.json" .profile 配置档) || return 1
     reality_mode=$(jq -r '.reality_mode // "direct"' "$stage/entry-node.json") || return 1
     case "$profile" in hysteria2|anytls|anyreality|shadowsocks|vmess_ws|vless_ws|vless_reality) ;; *) _error '此协议的节点操作尚未实现'; return 1 ;; esac
-    # 删除不再需要连接该节点，只按登记清理；编辑仍严格比对节点自身事实。
-    if [[ "$action" != delete ]]; then
-        sbd_entry_align "$stage" "$stage/entry-node.json" "$scope" || return 1
-    fi
     tag=$(sbd_entry_text "$stage/entry-node.json" .inbound_tag inbound标识) || return 1
     if [[ "$action" = delete ]]; then
         jq -e --arg tag "$tag" '[.inbounds[]? | select(.tag==$tag)] | length==1' "$stage/config.json" >/dev/null ||
@@ -960,7 +750,8 @@ sbd_entry_change() {
             sbd_entry_ss_key "$(jq -r '.method' <<< "$value")" <<< "$(jq -r '.password' <<< "$value")" || return 1
             source=$(jq -r '.network // "both"' <<< "$value") || return 1
             case "$source" in tcp|udp|both) ;; *) _error 'Shadowsocks 监听网络无效'; return 1 ;; esac
-            sbd_entry_port "$stage" "$(jq -r '.listen' "$stage/entry-inbound.json")" "$(jq -r '.listen_port' "$stage/entry-inbound.json")" "$source" "$tag" || return 1
+            listen_value=$(jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json") || { _error 'Shadowsocks inbound 缺失或重复'; return 1; }
+            sbd_entry_port "$stage" "$(jq -r '.listen' <<< "$listen_value")" "$(jq -r '.listen_port' <<< "$listen_value")" "$source" "$tag" || return 1
             content=$(jq --arg tag "$tag" --slurpfile value <(printf '%s' "$value") --arg network "$source" '(.inbounds[]|select(.tag==$tag)) |=
                 (.method=$value[0].method | .password=$value[0].password | del(.network) | if $network!="both" then .network=$network else . end)' "$stage/config.json") || return 1
             sbd_record_write "$stage/config.json" "$content" || return 1
@@ -1010,7 +801,7 @@ sbd_entry_change() {
         else . end
     ' "$stage/registry.json") || return 1
     sbd_record_write "$stage/registry.json" "$content" || return 1
-    sbd_export_rebuild "$stage" "$id" strict
+    sbd_export_rebuild "$stage" "$id"
 }
 
 sbd_entry_default() {
@@ -1705,16 +1496,12 @@ sbd_entries_list() {
     done
 }
 
-sbd_entry_adopt() {
-    local stage="$1" tag="$2" facts="$3" id="${4:-}" export_mode="${5:-rebuild}" content profile inbound client source share='{}' name server port cert key public short trust cid actual_type transport ports
-    sbd_record_write "$stage/adopt-facts.json" "$facts" || return 1
-    jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/adopt-inbound.json" || { _error '配置中没有唯一的 inbound'; return 1; }
-    inbound=$(cat "$stage/adopt-inbound.json") || return 1
-    if jq -e '(.tls.reality.handshake.server? // "") as $server |
-        $server=="127.0.0.1" or $server=="::1" or $server=="localhost"' <<< "$inbound" >/dev/null; then
-        _error '检测到 Reality Tunnel 回环握手，暂不支持接管；请保留原节点或手工登记'
-        return 1
-    fi
+sbd_entry_sync_apply() {
+    local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid actual_type transport ports
+    sbd_record_write "$stage/sync-facts.json" "$facts" || return 1
+    jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/sync-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
+    inbound=$(cat "$stage/sync-inbound.json") || return 1
+    jq -e --arg id "$id" --arg tag "$tag" '[.nodes[]|select(.id==$id and .inbound_tag==$tag)]|length==1' "$stage/registry.json" >/dev/null || { _error '同步须保持节点 ID 和 inbound 关联'; return 1; }
     actual_type=$(jq -r .type <<< "$inbound") && transport=$(jq -r '.transport.type // "tcp"' <<< "$inbound") || return 1
     case "$actual_type:$transport:$(jq -r '.tls.reality.enabled // false' <<< "$inbound")" in
         shadowsocks:tcp:false) profile=shadowsocks ;;
@@ -1726,32 +1513,26 @@ sbd_entry_adopt() {
         hysteria2:tcp:false) profile=hysteria2 ;;
         *) _error '此原生组合不在七档可完整导出的托管范围'; return 1 ;;
     esac
-    if [[ -n "$id" ]]; then
-        jq -e --arg id "$id" --arg tag "$tag" '[.nodes[]|select(.id==$id and .inbound_tag==$tag)]|length==1' "$stage/registry.json" >/dev/null || { _error '协调须保持节点 ID 和 inbound 关联'; return 1; }
-    else
-        jq -e --arg tag "$tag" 'all(.nodes[];.inbound_tag!=$tag)' "$stage/registry.json" >/dev/null || { _error '此 inbound 已托管，请选择协调'; return 1; }
-        id=$(openssl rand -hex 8) || return 1; id="node.$id"
-    fi
-    name=$(sbd_entry_text "$stage/adopt-facts.json" .name 显示名) && server=$(sbd_entry_text "$stage/adopt-facts.json" .server 客户端地址) || return 1
-    port=$(sbd_integer "$(jq -r .server_port "$stage/adopt-facts.json")" 1 65535) || { _error '客户端端口无效'; return 1; }
+    name=$(sbd_entry_text "$stage/sync-facts.json" .name 显示名) && server=$(sbd_entry_text "$stage/sync-facts.json" .server 客户端地址) || return 1
+    port=$(sbd_integer "$(jq -r .server_port "$stage/sync-facts.json")" 1 65535) || { _error '客户端端口无效'; return 1; }
     sbd_entry_host "$server" || return 1
     client=$(jq -n --arg type "$actual_type" --arg server "$server" --argjson port "$port" '{type:$type,server:$server,server_port:$port}') || return 1
     if [[ "$profile" = shadowsocks ]]; then
-        client=$(jq --slurpfile inbound "$stage/adopt-inbound.json" '. + ($inbound[0]|{method,password} + (if has("network") then {network} else {} end))' <<< "$client") || return 1
+        client=$(jq --slurpfile inbound "$stage/sync-inbound.json" '. + ($inbound[0]|{method,password} + (if has("network") then {network} else {} end))' <<< "$client") || return 1
         source='{"kind":"none"}'
     else
-        jq -e '.users|length==1' <<< "$inbound" >/dev/null || { _error '仅接管可唯一对应一个客户端的单用户节点'; return 1; }
-        client=$(jq --slurpfile inbound "$stage/adopt-inbound.json" '. + ($inbound[0].users[0]|{uuid,password,flow}|with_entries(select(.value!=null)))' <<< "$client") || return 1
+        jq -e '.users|length==1' <<< "$inbound" >/dev/null || { _error '仅同步可唯一对应一个客户端的单用户节点'; return 1; }
+        client=$(jq --slurpfile inbound "$stage/sync-inbound.json" '. + ($inbound[0].users[0]|{uuid,password,flow}|with_entries(select(.value!=null)))' <<< "$client") || return 1
         if [[ "$profile" = vmess_ws ]]; then client=$(jq '. + {security:"auto",alter_id:0}' <<< "$client") || return 1; fi
         if [[ "$profile" = *_ws ]]; then
-            content=$(jq -c --slurpfile inbound "$stage/adopt-inbound.json" '.cdn + {path:$inbound[0].transport.path}' "$stage/adopt-facts.json") || return 1
+            content=$(jq -c --slurpfile inbound "$stage/sync-inbound.json" '.cdn + {path:$inbound[0].transport.path}' "$stage/sync-facts.json") || return 1
             sbd_entry_cdn "$content" || return 1
-            client=$(jq --argjson cdn "$content" --argjson utls "$(jq -c '.utls // {}' "$stage/adopt-facts.json")" '. + {tls:({enabled:true,server_name:$cdn.host} + (if ($utls|length)>0 then {utls:$utls} else {} end)),transport:{type:"ws",path:$cdn.path,headers:{Host:$cdn.host}}}' <<< "$client") || return 1
+            client=$(jq --argjson cdn "$content" --argjson utls "$(jq -c '.utls // {}' "$stage/sync-facts.json")" '. + {tls:({enabled:true,server_name:$cdn.host} + (if ($utls|length)>0 then {utls:$utls} else {} end)),transport:{type:"ws",path:$cdn.path,headers:{Host:$cdn.host}}}' <<< "$client") || return 1
             source='{"kind":"cdn"}'
         elif [[ "$profile" = anyreality || "$profile" = vless_reality ]]; then
             key=$(jq -er '.tls.reality.private_key' <<< "$inbound") || return 1
             public=$(sbd_entry_public_key "$key" "$stage") || return 1
-            short=$(jq -er '.short_id|select(type=="string")' "$stage/adopt-facts.json") || { _error '须明确填写一个已配置的 short_id'; return 1; }
+            short=$(jq -er '.short_id|select(type=="string")' "$stage/sync-facts.json") || { _error '须保留一个已配置的 short_id'; return 1; }
             content=$(jq -n --arg name "$(jq -r '.tls.server_name' <<< "$inbound")" --arg key "$public" --arg short "$short" '{enabled:true,server_name:$name,reality:{enabled:true,public_key:$key,short_id:$short},utls:{enabled:true,fingerprint:"chrome"}}') || return 1
             client=$(jq --argjson tls "$content" '.tls=$tls' <<< "$client") || return 1
             source='{"kind":"reality"}'
@@ -1761,37 +1542,38 @@ sbd_entry_adopt() {
                 jq -e --arg cid "$cid" 'any(.certificate_providers[]?;.tag==$cid and .type=="acme")' "$stage/config.json" >/dev/null || { _error '只能登记可理解的原生 ACME 来源'; return 1; }
                 content=$(jq --arg id "$cid" '.tls.providers=((.tls.providers // [])+[$id]|unique)' "$stage/registry.json") || return 1
                 sbd_record_write "$stage/registry.json" "$content" || return 1
-                name=$(sbd_entry_text "$stage/adopt-facts.json" .server_name SNI) || return 1
+                name=$(jq -r '.tls.server_name // empty' <<< "$inbound") || return 1
+                [[ -n "$name" ]] || name=$(sbd_entry_text "$stage/sync-facts.json" .server_name SNI) || return 1
                 source=$(jq -n --arg id "$cid" --arg name "$name" '{kind:"provider",id:$id,server_name:$name}') || return 1
                 client=$(jq --arg name "$name" '.tls={enabled:true,server_name:$name}' <<< "$client") || return 1
             else
-                if ! cert=$(jq -er '.tls.certificate_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound") || ! key=$(jq -er '.tls.key_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound"); then _error '接管仅支持已登记 provider 或单文件 PEM，不猜测内联证书来源'; return 1; fi
-                name=$(sbd_entry_text "$stage/adopt-facts.json" .server_name SNI) && trust=$(sbd_entry_text "$stage/adopt-facts.json" .trust 信任方式) || return 1
+                if ! cert=$(jq -er '.tls.certificate_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound") || ! key=$(jq -er '.tls.key_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound"); then _error '同步仅支持已登记 provider 或单文件 PEM，不猜测内联证书来源'; return 1; fi
+                name=$(jq -r '.tls.server_name // empty' <<< "$inbound") && trust=$(sbd_entry_text "$stage/sync-facts.json" .trust 信任方式) || return 1
+                [[ -n "$name" ]] || name=$(sbd_entry_text "$stage/sync-facts.json" .server_name SNI) || return 1
                 sbd_tls_material_add "$stage" import "$name" "$cert" "$key" || return 1
-                cid=$(jq -r '.tls.certificates[-1].id' "$stage/registry.json") || return 1
+                cid=$(jq -r --arg name "$name" --arg cert "$cert" --arg key "$key" '[.tls.certificates[]?|select(.server_name==$name and .certificate_path==$cert and .key_path==$key)][0].id' "$stage/registry.json") || return 1
                 source=$(jq -n --arg id "$cid" --arg trust "$trust" '{kind:"certificate",id:$id,trust:$trust}') || return 1
                 content=$(sbd_tls_client "$stage" "$cid" "$trust") || return 1
                 client=$(jq --argjson tls "$content" '.tls=$tls' <<< "$client") || return 1
                 if [[ "$trust" != system ]]; then share=$(jq -n --arg sha "$(sbd_entry_cert_sha "$cert")" '{certificate_sha256:$sha}') || return 1; fi
             fi
             if [[ "$profile" = hysteria2 ]]; then
-                content=$(jq -c '.client_options // {}' "$stage/adopt-facts.json") || return 1
-                ports=$(jq -c '.server_ports // []' "$stage/adopt-facts.json") || return 1
-                client=$(jq --argjson options "$content" --argjson ports "$ports" --slurpfile inbound "$stage/adopt-inbound.json" '. + $options + (if ($ports|length)>0 then {server_ports:$ports} else {} end) + (if $inbound[0].obfs!=null then {obfs:$inbound[0].obfs} else {} end) + (if $inbound[0].bbr_profile!=null then {bbr_profile:$inbound[0].bbr_profile} else {} end)' <<< "$client") || return 1
+                content=$(jq -c '.client_options // {}' "$stage/sync-facts.json") || return 1
+                ports=$(jq -c '.server_ports // []' "$stage/sync-facts.json") || return 1
+                client=$(jq --argjson options "$content" --argjson ports "$ports" --slurpfile inbound "$stage/sync-inbound.json" '. + $options + (if ($ports|length)>0 then {server_ports:$ports} else {} end) + (if $inbound[0].obfs!=null then {obfs:$inbound[0].obfs} else {} end) + (if $inbound[0].bbr_profile!=null then {bbr_profile:$inbound[0].bbr_profile} else {} end)' <<< "$client") || return 1
             fi
         fi
     fi
     if jq -e '.tls.alpn!=null' <<< "$inbound" >/dev/null && [[ "$profile" != *_ws && "$profile" != shadowsocks ]]; then
-        client=$(jq --slurpfile inbound "$stage/adopt-inbound.json" '.tls.alpn=$inbound[0].tls.alpn' <<< "$client") || return 1
+        client=$(jq --slurpfile inbound "$stage/sync-inbound.json" '.tls.alpn=$inbound[0].tls.alpn' <<< "$client") || return 1
     fi
-    name=$(jq -r .name "$stage/adopt-facts.json") || return 1
+    name=$(jq -r .name "$stage/sync-facts.json") || return 1
     content=$(jq -n --arg id "$id" --arg tag "$tag" --arg profile "$profile" --arg name "$name" --slurpfile client <(printf '%s' "$client") --argjson source "$source" --argjson share "$share" --argjson facts "$facts" '
         {id:$id,inbound_tag:$tag,profile:$profile,name:$name,client:$client[0],tls_source:$source,share:$share} +
         (if $source.kind=="certificate" then {certificate_id:$source.id} else {} end) +
-        (if $source.kind=="cdn" then {ingress:{type:"cdn",host:$facts.cdn.host,origin_port:$facts.cdn.origin_port}} else {} end)') || return 1
-    sbd_record_write "$stage/adopt-node.json" "$content" || return 1
-    sbd_entry_align "$stage" "$stage/adopt-node.json" || return 1
-    content=$(jq --arg id "$id" --slurpfile node "$stage/adopt-node.json" '.nodes=([.nodes[]|select(.id!=$id)]+$node)' "$stage/registry.json") || return 1
-    sbd_record_write "$stage/registry.json" "$content" || return 1
-    [[ "$export_mode" = no-export ]] || sbd_export_rebuild "$stage" "$id" strict
+        (if $source.kind=="cdn" then {ingress:{type:"cdn",host:$facts.cdn.host,origin_port:$facts.cdn.origin_port}} else {} end) +
+        (if $facts.reality_mode=="tunnel" then {reality_mode:"tunnel",tunnel_tag:$facts.tunnel_tag,tunnel_port:$facts.tunnel_port} else {} end)') || return 1
+    sbd_record_write "$stage/sync-node.json" "$content" || return 1
+    content=$(jq --arg id "$id" --slurpfile node "$stage/sync-node.json" '.nodes=([.nodes[]|select(.id!=$id)]+$node)' "$stage/registry.json") || return 1
+    sbd_record_write "$stage/registry.json" "$content"
 }
