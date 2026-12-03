@@ -1497,7 +1497,7 @@ sbd_entries_list() {
 }
 
 sbd_entry_sync_apply() {
-    local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid actual_type transport ports current
+    local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid provider actual_type transport ports current
     sbd_record_write "$stage/sync-facts.json" "$facts" || return 1
     jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/sync-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
     inbound=$(cat "$stage/sync-inbound.json") || return 1
@@ -1513,6 +1513,10 @@ sbd_entry_sync_apply() {
         hysteria2:tcp:false) profile=hysteria2 ;;
         *) _error '此原生组合不在七档可完整导出的托管范围'; return 1 ;;
     esac
+    if [[ "$profile" != shadowsocks ]]; then
+        jq -e '(.tls // {}) | ((.client_authentication // "no")=="no" and ((.ech.enabled // false)|not))' "$stage/sync-inbound.json" >/dev/null ||
+            { _error '此节点附带未登记的 TLS 客户端认证或 ECH，无法完整重建客户端资料'; return 1; }
+    fi
     name=$(sbd_entry_text "$stage/sync-facts.json" .name 显示名) && server=$(sbd_entry_text "$stage/sync-facts.json" .server 客户端地址) || return 1
     port=$(sbd_integer "$(jq -r .server_port "$stage/sync-facts.json")" 1 65535) || { _error '客户端端口无效'; return 1; }
     sbd_entry_host "$server" || return 1
@@ -1547,17 +1551,29 @@ sbd_entry_sync_apply() {
         else
             cid=$(jq -r '.tls.certificate_provider // empty' <<< "$inbound") || return 1
             if [[ -n "$cid" ]]; then
-                jq -e --arg cid "$cid" 'any(.certificate_providers[]?;.tag==$cid and .type=="acme")' "$stage/config.json" >/dev/null || { _error '只能登记可理解的原生 ACME 来源'; return 1; }
-                content=$(jq --arg id "$cid" '.tls.providers=((.tls.providers // [])+[$id]|unique)' "$stage/registry.json") || return 1
-                sbd_record_write "$stage/registry.json" "$content" || return 1
+                provider=$(jq -ce --arg cid "$cid" '[.certificate_providers[]?|select(.tag==$cid and .type=="acme")]|select(length==1)|.[0]' "$stage/config.json") ||
+                    { _error '只能登记可理解的原生 ACME 来源'; return 1; }
                 name=$(jq -r '.tls.server_name // empty' <<< "$inbound") || return 1
                 [[ -n "$name" ]] || name=$(sbd_entry_text "$stage/sync-facts.json" .server_name SNI) || return 1
+                sbd_entry_provider_name "$name" <<< "$provider" || return 1
+                if [[ "$profile" = hysteria2 && "$(jq -r '.key_type // "p256"' <<< "$provider")" = ed25519 ]]; then
+                    _error '当前 Hysteria2 模板不能搭配 Ed25519 ACME provider，请选择 P-256/RSA 来源'; return 1
+                fi
+                content=$(jq --arg id "$cid" '.tls.providers=((.tls.providers // [])+[$id]|unique)' "$stage/registry.json") || return 1
+                sbd_record_write "$stage/registry.json" "$content" || return 1
                 source=$(jq -n --arg id "$cid" --arg name "$name" '{kind:"provider",id:$id,server_name:$name}') || return 1
                 client=$(jq --arg name "$name" '.tls={enabled:true,server_name:$name}' <<< "$client") || return 1
             else
                 if ! cert=$(jq -er '.tls.certificate_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound") || ! key=$(jq -er '.tls.key_path|if type=="array" then select(length==1)|.[0] else . end|select(type=="string")' <<< "$inbound"); then _error '同步仅支持已登记 provider 或单文件 PEM，不猜测内联证书来源'; return 1; fi
                 name=$(jq -r '.tls.server_name // empty' <<< "$inbound") && trust=$(sbd_entry_text "$stage/sync-facts.json" .trust 信任方式) || return 1
                 [[ -n "$name" ]] || name=$(sbd_entry_text "$stage/sync-facts.json" .server_name SNI) || return 1
+                if [[ "$profile" = hysteria2 ]]; then
+                    openssl x509 -in "$cert" -noout -text > "$stage/sync-certificate-info" ||
+                        { _error '证书算法读取失败'; return 1; }
+                    if grep -q 'Public Key Algorithm: ED25519' "$stage/sync-certificate-info"; then
+                        _error '当前 Hysteria2 模板使用 Chrome QUIC，不能搭配 Ed25519 证书，请选择 RSA/ECDSA 证书'; return 1
+                    fi
+                fi
                 sbd_tls_material_add "$stage" import "$name" "$cert" "$key" || return 1
                 cid=$(jq -r --arg name "$name" --arg cert "$cert" --arg key "$key" '[.tls.certificates[]?|select(.server_name==$name and .certificate_path==$cert and .key_path==$key)][0].id' "$stage/registry.json") || return 1
                 source=$(jq -n --arg id "$cid" --arg trust "$trust" '{kind:"certificate",id:$id,trust:$trust}') || return 1

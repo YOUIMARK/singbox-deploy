@@ -234,6 +234,96 @@ edit_with_unrelated_missing_inbound() {
     t_assert '无关节点缺 inbound 不阻塞本次编辑' jq -e --arg id "$first" '.nodes[]|select(.id==$id)|.name=="不相关漂移仍可改名"' "$SBD_REGISTRY"
     t_assert '无关节点登记不被本次编辑重写' jq -e --arg id "$second" --arg name "$before" '.nodes[]|select(.id==$id)|.name==$name' "$SBD_REGISTRY"
 }
+edit_with_unrelated_broken_pin() {
+    t_seed
+    t_entry_add anytls
+    local first="$NODE_ID" second cert_id link
+    t_entry_add vmess_ws
+    second="$NODE_ID"
+    cert_id=$(jq -r --arg id "$first" '.nodes[]|select(.id==$id)|.certificate_id' "$SBD_REGISTRY") || exit 1
+    jq --arg id "$cert_id" '(.tls.certificates[]|select(.id==$id)).certificate_path="/tmp/missing-cert.pem"' \
+        "$SBD_REGISTRY" > "$CASE_TMP/registry-broken.json" || exit 1
+    cp -- "$CASE_TMP/registry-broken.json" "$SBD_REGISTRY" || exit 1
+    link=$(cat "$SBD_EXPORTS/$first.txt") || exit 1
+    t_entry_save
+    t_run 0 sbd_apply sbd_entry_change "$second" name '无关证书漂移仍可改名'
+    t_assert '无关证书指纹损坏不阻塞本次编辑' jq -e --arg id "$second" '.nodes[]|select(.id==$id)|.name=="无关证书漂移仍可改名"' "$SBD_REGISTRY"
+    t_assert '无关节点旧导出不被定点重建覆盖' cmp -s "$ENTRY_SAVED/exports/$first.txt" "$SBD_EXPORTS/$first.txt"
+    t_assert '无关节点旧链接继续出现在清单' grep -Fxq -- "$link" "$SBD_EXPORTS/links.txt"
+}
+rebuild_hy2_rejects_ed25519_certificate() {
+    t_seed
+    t_entry_add hysteria2
+    local tag alt
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    alt="$CASE_TMP/ed25519"
+    mkdir -p "$alt" || exit 1
+    openssl genpkey -algorithm ED25519 -out "$alt/key.pem" >/dev/null 2>&1 || exit 1
+    openssl req -x509 -new -key "$alt/key.pem" -days 30 \
+        -subj '/CN=node.example.com' -addext 'subjectAltName=DNS:node.example.com' \
+        -out "$alt/cert.pem" >/dev/null 2>&1 || exit 1
+    t_patch_config --arg tag "$tag" --arg cert "$alt/cert.pem" --arg key "$alt/key.pem" \
+        '.inbounds |= map(if .tag==$tag then .tls.certificate_path=$cert | .tls.key_path=$key else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '不能搭配 Ed25519 证书'
+    t_entry_unchanged
+}
+rebuild_hy2_rejects_ed25519_provider() {
+    t_seed
+    t_entry_add hysteria2
+    local tag provider
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    provider=hy2-ed25519
+    t_run 0 sbd_apply sbd_tls_provider_add "$provider" node.example.com ops@example.com \
+        '{"provider":"cloudflare","api_token":"fixture-token"}'
+    t_patch_config --arg tag "$tag" --arg provider "$provider" \
+        '.inbounds |= map(if .tag==$tag then .tls={enabled:true,certificate_provider:$provider,server_name:"node.example.com"} else . end) |
+         .certificate_providers |= map(if .tag==$provider then .key_type="ed25519" else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '不能搭配 Ed25519 ACME provider'
+    t_entry_unchanged
+}
+rebuild_rejects_provider_sni_mismatch() {
+    t_seed
+    t_entry_add anytls
+    local tag provider
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    provider=sni-mismatch
+    t_run 0 sbd_apply sbd_tls_provider_add "$provider" example.com ops@example.com \
+        '{"provider":"cloudflare","api_token":"fixture-token"}'
+    t_patch_config --arg tag "$tag" --arg provider "$provider" \
+        '.inbounds |= map(if .tag==$tag then .tls={enabled:true,certificate_provider:$provider,server_name:"other.example.net"} else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" 'SNI 不在 provider 的签发域名内'
+    t_entry_unchanged
+}
+rebuild_rejects_mtls() {
+    t_seed
+    t_entry_add anytls
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" \
+        '.inbounds |= map(if .tag==$tag then .tls.client_authentication="require" else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '未登记的 TLS 客户端认证或 ECH'
+    t_entry_unchanged
+}
+rebuild_rejects_ech() {
+    t_seed
+    t_entry_add anytls
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" \
+        '.inbounds |= map(if .tag==$tag then .tls.ech={enabled:true} else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '未登记的 TLS 客户端认证或 ECH'
+    t_entry_unchanged
+}
 state_failure() {
     t_seed
     mv() {
@@ -263,5 +353,11 @@ t_case '重复重建导出稳定' rebuild_repeatable
 t_case '同路径证书轮换刷新分享指纹' cert_content_rotation
 t_case '配置缺少 inbound 时重建明确失败并保留旧导出' rebuild_without_config_inbound
 t_case '无关节点缺少 inbound 不阻塞本次编辑' edit_with_unrelated_missing_inbound
+t_case '无关节点证书指纹损坏不阻塞本次编辑且保留旧导出' edit_with_unrelated_broken_pin
+t_case 'Hysteria2 重建拒绝 Ed25519 文件证书' rebuild_hy2_rejects_ed25519_certificate
+t_case 'Hysteria2 重建拒绝 Ed25519 ACME provider' rebuild_hy2_rejects_ed25519_provider
+t_case 'ACME provider SNI 不匹配时重建失败' rebuild_rejects_provider_sni_mismatch
+t_case '未登记的 mTLS 配置重建失败' rebuild_rejects_mtls
+t_case '未登记的 ECH 配置重建失败' rebuild_rejects_ech
 t_case '创建节点 state 失败整组回滚' state_failure
 t_finish

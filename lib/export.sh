@@ -238,31 +238,47 @@ sbd_export_certificate_pin_refresh() {
     sbd_record_write "$stage/registry.json" "$content"
 }
 
-# 从当前 config.json 同步指定节点（未指定则全部），再全量生成客户端 JSON 与分享链接。
+# 从当前 config.json 同步指定节点（未指定则全部），只重写对应导出。
 sbd_export_rebuild() {
     local stage="$1" target="${2:-}" next="$1/exports-next" work="$1/export-work"
     local id name outbound uri content
     sbd_export_metadata_check "$stage/registry.json" || return 1
+    if [[ -n "$target" ]]; then
+        jq -e --arg id "$target" 'any(.nodes[];.id==$id)' "$stage/registry.json" >/dev/null ||
+            { _error '重建目标节点未登记'; return 1; }
+    fi
     [[ ! -e "$next" && ! -e "$work" ]] || { _error '导出候选位置被占用'; return 1; }
     mkdir -m 700 -- "$next" "$work" || { _error '创建导出候选失败'; return 1; }
-    printf '' > "$next/links.txt" || { _error '创建分享清单失败'; return 1; }
+    if [[ -n "$target" ]]; then
+        if [[ -d "$stage/exports" ]]; then
+            cp -a -- "$stage/exports/." "$next/" || { _error '复制现有导出失败'; return 1; }
+        fi
+        sbd_export_prune "$stage" "$next" || return 1
+    fi
+    : > "$next/links.txt" || { _error '创建分享清单失败'; return 1; }
     jq -r '.nodes[].id' "$stage/registry.json" > "$work/ids" || { _error '读取节点列表失败'; return 1; }
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
-        [[ -n "$target" && "$target" != "$id" ]] || sbd_entry_sync "$stage" "$id" || return 1
-        sbd_export_certificate_pin_refresh "$stage" "$id" || return 1
-        jq --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json" > "$work/node.json" || { _error '读取节点资料失败'; return 1; }
-        name=$(jq -er '.name' "$work/node.json") || return 1
-        outbound=$(jq '.client + {tag:.id}' "$work/node.json") || return 1
-        content=$(jq -n --slurpfile outbound <(printf '%s' "$outbound") --arg id "$id" '{log:{level:"warn"},dns:{servers:[{type:"local",tag:"system"}],final:"system"},outbounds:$outbound,route:{final:$id,default_domain_resolver:"system"}}') || return 1
-        sbd_record_write "$work/config.json" "$content" || return 1
-        sbd_prepare_config "$work" || { _error "客户端配置检查失败: $id"; return 1; }
-        uri=$(sbd_share_build "$work/node.json") || return 1
-        [[ -n "$uri" && "$uri" != *$'\n'* && "$uri" = *://* ]] || { _error '分享适配器没有生成单行 URI，保留旧输出'; return 1; }
-        if ! cp -- "$work/config.json" "$next/$id.json" || ! cp -- "$work/schema.json" "$next/schema.json" ||
-            ! printf '%s\n' "$uri" > "$next/$id.txt" || ! printf '%s\n' "$uri" >> "$next/links.txt"; then
-            _error "写入节点导出失败: $name"; return 1
+        if [[ -z "$target" || "$target" = "$id" ]]; then
+            sbd_entry_sync "$stage" "$id" || return 1
+            sbd_export_certificate_pin_refresh "$stage" "$id" || return 1
+            jq --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json" > "$work/node.json" || { _error '读取节点资料失败'; return 1; }
+            name=$(jq -er '.name' "$work/node.json") || return 1
+            outbound=$(jq '.client + {tag:.id}' "$work/node.json") || return 1
+            content=$(jq -n --slurpfile outbound <(printf '%s' "$outbound") --arg id "$id" '{log:{level:"warn"},dns:{servers:[{type:"local",tag:"system"}],final:"system"},outbounds:$outbound,route:{final:$id,default_domain_resolver:"system"}}') || return 1
+            sbd_record_write "$work/config.json" "$content" || return 1
+            sbd_prepare_config "$work" || { _error "客户端配置检查失败: $id"; return 1; }
+            uri=$(sbd_share_build "$work/node.json") || return 1
+            [[ -n "$uri" && "$uri" != *$'\n'* && "$uri" = *://* ]] || { _error '分享适配器没有生成单行 URI，保留旧输出'; return 1; }
+            if ! cp -- "$work/config.json" "$next/$id.json" || ! cp -- "$work/schema.json" "$next/schema.json" ||
+                ! printf '%s\n' "$uri" > "$next/$id.txt"; then
+                _error "写入节点导出失败: $name"; return 1
+            fi
         fi
+    done < "$work/ids"
+    while IFS= read -r id; do
+        [[ -n "$id" && -s "$next/$id.txt" ]] || continue
+        cat -- "$next/$id.txt" >> "$next/links.txt" || { _error '重建分享清单失败'; return 1; }
     done < "$work/ids"
     rm -rf -- "$stage/exports" || { _error '替换暂存导出失败'; return 1; }
     mv -- "$next" "$stage/exports" || { _error '发布暂存导出失败'; return 1; }
