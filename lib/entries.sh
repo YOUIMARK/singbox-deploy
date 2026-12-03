@@ -1497,7 +1497,7 @@ sbd_entries_list() {
 }
 
 sbd_entry_sync_apply() {
-    local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid actual_type transport ports
+    local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid actual_type transport ports current
     sbd_record_write "$stage/sync-facts.json" "$facts" || return 1
     jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/sync-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
     inbound=$(cat "$stage/sync-inbound.json") || return 1
@@ -1532,7 +1532,15 @@ sbd_entry_sync_apply() {
         elif [[ "$profile" = anyreality || "$profile" = vless_reality ]]; then
             key=$(jq -er '.tls.reality.private_key' <<< "$inbound") || return 1
             public=$(sbd_entry_public_key "$key" "$stage") || return 1
-            short=$(jq -er '.short_id|select(type=="string")' "$stage/sync-facts.json") || { _error '须保留一个已配置的 short_id'; return 1; }
+            current=$(jq -r '.short_id // ""' "$stage/sync-facts.json") || return 1
+            short=$(jq -er --arg current "$current" '
+                (.tls.reality.short_id // []) |
+                (if type=="string" then [.] elif type=="array" then . else [] end) |
+                map(select(type=="string")) |
+                if length==0 then empty
+                elif index($current) != null then $current
+                else .[0] end
+            ' "$stage/sync-inbound.json") || { _error 'Reality 配置中没有可用的 short_id'; return 1; }
             content=$(jq -n --arg name "$(jq -r '.tls.server_name' <<< "$inbound")" --arg key "$public" --arg short "$short" '{enabled:true,server_name:$name,reality:{enabled:true,public_key:$key,short_id:$short},utls:{enabled:true,fingerprint:"chrome"}}') || return 1
             client=$(jq --argjson tls "$content" '.tls=$tls' <<< "$client") || return 1
             source='{"kind":"reality"}'

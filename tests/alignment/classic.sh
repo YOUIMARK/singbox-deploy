@@ -89,6 +89,16 @@ vision_rotate() {
     t_assert '密钥重建但保留 Vision' jq -e --arg old "$old" '.nodes[0].client|.tls.reality.public_key!=$old and .flow=="xtls-rprx-vision"' "$SBD_REGISTRY"
     t_run 0 t_classic_uri
 }
+reality_short_id_rotation() {
+    t_seed
+    t_entry_add vless_reality
+    local id="$NODE_ID" new_sid='ab12cd34'
+    t_patch_config --arg sid "$new_sid" '.inbounds[0].tls.reality.short_id=[$sid]'
+    t_run 0 sbd_apply sbd_export_rebuild
+    t_assert '重建同步 config 中新的 Reality short_id' jq -e --arg id "$id" --arg sid "$new_sid" '.nodes[]|select(.id==$id)|.client.tls.reality.short_id==$sid' "$SBD_REGISTRY"
+    t_assert '分享链接使用新的 Reality short_id' grep -Fq "sid=$new_sid" "$SBD_EXPORTS/$id.txt"
+    t_run 0 t_classic_uri
+}
 rebuild_syncs_manual_change() {
     t_seed
     t_entry_add vmess_ws
@@ -98,6 +108,7 @@ rebuild_syncs_manual_change() {
     t_assert '重建同步手工 UUID' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.uuid=="69e480fd-5918-468c-b730-7c7b8fa81b8b"' "$SBD_REGISTRY"
     t_assert '重建同步手工 WS 路径' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.transport.path=="/changed"' "$SBD_REGISTRY"
     t_assert '导出的客户端 JSON 使用新路径' jq -e '.outbounds[0].transport.path=="/changed"' "$SBD_EXPORTS/$id.json"
+    t_run 0 t_classic_uri
 }
 preserve_ws() {
     t_seed
@@ -113,6 +124,7 @@ t_case '监听端口新 tag 冲突追加序号' listen_tag_collision
 t_case 'CDN 节点改回源端口保留前端分享端口' cdn_listen_keeps_frontend_port
 t_case '三种 UUID 配置档真实认证更新' uuid_edits
 t_case 'VLESS Reality 重新生成密钥并保留 Vision' vision_rotate
+t_case 'Reality short_id 轮换后重建跟随 config' reality_short_id_rotation
 t_case 'VMess 手工 UUID/路径通过重建同步到链接' rebuild_syncs_manual_change
 t_case '节点编辑保留合法 WS 响应头与自定义出口' preserve_ws
 t_finish
