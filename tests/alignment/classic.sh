@@ -110,6 +110,39 @@ rebuild_syncs_manual_change() {
     t_assert '导出的客户端 JSON 使用新路径' jq -e '.outbounds[0].transport.path=="/changed"' "$SBD_EXPORTS/$id.json"
     t_run 0 t_classic_uri
 }
+rebuild_rejects_vmess_alter_id() {
+    t_seed
+    t_entry_add vmess_ws
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .users[0].alterId=1 else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" 'alterId 仅支持 0'
+    t_entry_unchanged
+}
+rebuild_rejects_ws_early_data() {
+    t_seed
+    t_entry_add vmess_ws
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .transport.max_early_data=1024 else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '早期数据头或传输参数'
+    t_entry_unchanged
+}
+rebuild_rejects_ws_early_header() {
+    t_seed
+    t_entry_add vless_ws
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .transport.early_data_header_name="X-Early-Data" else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '早期数据头或传输参数'
+    t_entry_unchanged
+}
 preserve_ws() {
     t_seed
     t_entry_add vless_ws
@@ -126,5 +159,8 @@ t_case '三种 UUID 配置档真实认证更新' uuid_edits
 t_case 'VLESS Reality 重新生成密钥并保留 Vision' vision_rotate
 t_case 'Reality short_id 轮换后重建跟随 config' reality_short_id_rotation
 t_case 'VMess 手工 UUID/路径通过重建同步到链接' rebuild_syncs_manual_change
+t_case 'VMess 服务端 alterId 非零时重建失败' rebuild_rejects_vmess_alter_id
+t_case 'WS 服务端 max_early_data 漂移时重建失败' rebuild_rejects_ws_early_data
+t_case 'WS 服务端早期数据头漂移时重建失败' rebuild_rejects_ws_early_header
 t_case '节点编辑保留合法 WS 响应头与自定义出口' preserve_ws
 t_finish

@@ -1527,7 +1527,21 @@ sbd_entry_sync_apply() {
     else
         jq -e '.users|length==1' <<< "$inbound" >/dev/null || { _error '仅同步可唯一对应一个客户端的单用户节点'; return 1; }
         client=$(jq --slurpfile inbound "$stage/sync-inbound.json" '. + ($inbound[0].users[0]|{uuid,password,flow}|with_entries(select(.value!=null)))' <<< "$client") || return 1
-        if [[ "$profile" = vmess_ws ]]; then client=$(jq '. + {security:"auto",alter_id:0}' <<< "$client") || return 1; fi
+        if [[ "$profile" = *_ws ]]; then
+            jq -e --arg header "$SBD_WS_EARLY_DATA_HEADER" '
+                (has("tls")|not) and
+                .transport.type=="ws" and
+                (.transport.max_early_data // 0)==0 and
+                .transport.early_data_header_name==$header and
+                ((.transport.headers // {}).Host // (.transport.headers // {}).host // "")==""
+            ' "$stage/sync-inbound.json" >/dev/null ||
+                { _error 'CDN WS 早期数据头或传输参数发生漂移，无法完整同步客户端'; return 1; }
+        fi
+        if [[ "$profile" = vmess_ws ]]; then
+            jq -e '(.users[0].alterId // 0)==0' "$stage/sync-inbound.json" >/dev/null ||
+                { _error 'VMess 服务端 alterId 仅支持 0，无法完整同步客户端'; return 1; }
+            client=$(jq '. + {security:"auto",alter_id:0}' <<< "$client") || return 1
+        fi
         if [[ "$profile" = *_ws ]]; then
             content=$(jq -c --slurpfile inbound "$stage/sync-inbound.json" '.cdn + {path:$inbound[0].transport.path}' "$stage/sync-facts.json") || return 1
             sbd_entry_cdn "$content" || return 1
