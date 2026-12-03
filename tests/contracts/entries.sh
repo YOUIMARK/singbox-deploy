@@ -51,16 +51,6 @@ anytls_contract() {
     t_assert 'ID 不依赖名称和端口' test "$NODE_ID" != anytls-19501
     t_run 0 t_entry_uri anytls
 }
-reconcile_targets_contract() {
-    t_seed
-    local stage="$CASE_TMP/reconcile-stage"
-    mkdir -p -- "$stage" || exit 1
-    jq '.nodes=[{id:"node.first",stale:true},{id:"node.second",stale:true}]' "$SBD_REGISTRY" > "$stage/registry.json" || exit 1
-    sbd_entry_reconcile() { return 0; }
-    sbd_export_rebuild() { printf '%s\n' "$2" > "$CASE_TMP/targets"; }
-    t_run 0 sbd_entry_reconcile_all "$stage"
-    t_assert '多节点严格目标使用逗号分隔' test "$(cat "$CASE_TMP/targets")" = 'node.first,node.second'
-}
 reality_contract() {
     t_seed
     t_entry_add anyreality
@@ -191,13 +181,11 @@ hy2_paired_bandwidth() {
     sbd_entry_hy2_manage_prompt "$node" 2 > "$CASE_TMP/prompt" 2>&1 <<< $'2\n100\n25' || exit 1
     t_assert '带宽菜单进入双端同步' test "$SBD_HY2_ACTION" = hy2_bandwidth_sync
     t_assert '一次录入服务器上下行' jq -e '.=={up_mbps:100,down_mbps:25}' <<< "$SBD_HY2_REQUEST"
-    t_entry_save
-    t_run 1 sbd_apply sbd_entry_change "$id" hy2_server_bandwidth '{"up_mbps":100,"down_mbps":25}'
-    t_contains "$CASE_TMP/output" '节点认证、TLS、混淆或带宽策略与元数据不一致'
-    t_entry_unchanged
+    t_run 0 sbd_apply sbd_entry_change "$id" hy2_server_bandwidth '{"up_mbps":100,"down_mbps":25}'
+    t_assert '服务端带宽可独立修改' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.up_mbps==100 and .down_mbps==25' "$SBD_CONFIG"
+    t_assert '独立修改服务端不写客户端带宽' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client|(has("up_mbps") or has("down_mbps"))|not' "$SBD_REGISTRY"
     t_run 1 sbd_apply sbd_entry_change "$id" hy2_bandwidth '{"client_options":{"up_mbps":8,"down_mbps":40},"server_options":{}}'
     t_contains "$CASE_TMP/output" '客户端与服务端带宽策略无效或不匹配'
-    t_entry_unchanged
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_bandwidth '{"client_options":{"up_mbps":8,"down_mbps":40},"server_options":{"up_mbps":100,"down_mbps":25}}'
     t_assert '客户端带宽值独立保存' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client|.up_mbps==8 and .down_mbps==40' "$SBD_REGISTRY"
     t_assert '服务端带宽值独立保存' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.up_mbps==100 and .down_mbps==25' "$SBD_CONFIG"
@@ -367,18 +355,20 @@ reality_tunnel_change_contract() {
     t_run 0 sbd_check_config
 }
 
-reality_tunnel_drift_contract() {
+reality_tunnel_drift_allows_edit() {
     t_reality_tunnel_seed
-    local spec id tunnel_tag name
+    local spec id tunnel_tag tunnel_port name
     spec=$(jq '.tls_source.mode="tunnel"' "$ROOT/tests/fixtures/entry-vless_reality.json") || exit 1
     t_run 0 sbd_apply sbd_entry_create "$spec"
     id=$(jq -r '.nodes[0].id' "$SBD_REGISTRY") || exit 1
     tunnel_tag=$(jq -r '.nodes[0].tunnel_tag' "$SBD_REGISTRY") || exit 1
+    tunnel_port=$(jq -r '.nodes[0].tunnel_port' "$SBD_REGISTRY") || exit 1
     name=$(jq -r '.nodes[0].name' "$SBD_REGISTRY") || exit 1
     t_patch_config --arg tag "$tunnel_tag" '(.inbounds[]|select(.tag==$tag)|.override_address)="wrong.example.com"'
-    t_run 1 sbd_apply sbd_entry_change "$id" name '漂移后的名字'
-    t_contains "$CASE_TMP/output" 'Tunnel 辅助入站或回源目标发生漂移'
-    t_assert '漂移时节点名未提交' jq -e --arg name "$name" '.nodes[0].name==$name' "$SBD_REGISTRY"
+    t_run 0 sbd_apply sbd_entry_change "$id" name '漂移后的名字'
+    t_assert '辅助入站漂移不阻塞节点编辑' jq -e --arg name "$name" '.nodes[0].name!=$name and .nodes[0].name=="漂移后的名字"' "$SBD_REGISTRY"
+    t_assert '编辑重建保留 Tunnel 元数据' jq -e --arg tag "$tunnel_tag" --argjson port "$tunnel_port" '.nodes[0]|.reality_mode=="tunnel" and .tunnel_tag==$tag and .tunnel_port==$port' "$SBD_REGISTRY"
+    t_assert '编辑不覆盖手工修改的辅助入站' jq -e --arg tag "$tunnel_tag" '.inbounds[]|select(.tag==$tag)|.override_address=="wrong.example.com"' "$SBD_CONFIG"
 }
 
 reality_tunnel_requires_defaults() {
@@ -443,21 +433,20 @@ reality_tunnel_two_nodes_contract() {
 }
 t_case '节点字段重问、十进制与秘密随机输入' field_contract
 t_case '节点编辑菜单不再询问映射端口' edit_menu_contract
-t_case '多节点协调统一严格目标分隔' reconcile_targets_contract
 t_case 'AnyTLS 真实配置与 URI 编码' anytls_contract
 t_case 'AnyReality 真实密钥与原生客户端/服务端' reality_contract
 t_case 'Hysteria2 默认 BBR 和证书指纹 URI' hy2_default
 t_case 'Hysteria2 两侧带宽与 Gecko 自定义 URI 扩展' hy2_custom
 t_case 'Hysteria2 创建向导一次带宽询问并镜像双端' hy2_prompt_contract
 t_case 'Hysteria2 编辑管理：端口跳跃、两侧带宽与混淆' hy2_management
-t_case 'ignore_client_bandwidth 下成对修改带宽并保留独立数值' hy2_paired_bandwidth
+t_case 'ignore_client_bandwidth 下服务端可独立修改且成对编辑保留数值' hy2_paired_bandwidth
 t_case '精简向导真实创建、自动分享、JSON 交付和 EOF 语义' create_prompt_contract
 t_case 'Reality 创建时选择直连或 Tunnel 握手' reality_mode_prompt_contract
 t_case '添加节点时导入自定义 PEM 证书并选择客户端信任' custom_certificate_prompt_contract
 t_case 'VLESS Reality Tunnel 创建、规则与导出' reality_tunnel_contract
 t_case 'AnyReality Tunnel 创建与删除清理' reality_tunnel_anyreality_contract
 t_case 'Reality Tunnel 改 SNI 同步辅助入站和规则' reality_tunnel_change_contract
-t_case 'Reality Tunnel 辅助入站漂移拒绝提交' reality_tunnel_drift_contract
+t_case 'Reality Tunnel 辅助入站漂移不阻塞编辑' reality_tunnel_drift_allows_edit
 t_case 'Reality Tunnel 缺少默认路由规则时拒绝创建' reality_tunnel_requires_defaults
 t_case 'Reality Tunnel 拒绝 IP 伪装目标' reality_tunnel_rejects_ip_contract
 t_case '恢复默认路由规则后 Tunnel 仍紧跟 sniff' reality_tunnel_defaults_restore_contract

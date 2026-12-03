@@ -18,14 +18,15 @@ edit_identity() {
     t_assert '密码同步原生用户' jq -e '.inbounds[0].users[0].password=="new@:/?# &+密码" and .inbounds[0].listen_port==19607' "$SBD_CONFIG"
     t_run 0 t_entry_uri anytls
 }
-drift_password() {
+edit_after_manual_change() {
     t_seed
     t_entry_add anytls
     t_patch_config '.inbounds[0].users[0].password="external-change" | .inbounds[0].padding_scheme=["stop=8"]'
-    t_entry_save
-    t_run 1 sbd_apply sbd_entry_change "$NODE_ID" password replace
-    t_contains "$CASE_TMP/output" '不一致'
-    t_entry_unchanged
+    t_run 0 sbd_apply sbd_entry_change "$NODE_ID" password replace
+    t_assert '手工改配置后仍可编辑节点' jq -e '.inbounds[0].users[0].password=="replace"' "$SBD_CONFIG"
+    t_assert '编辑后登记同步新凭据' jq -e '.nodes[0].client.password=="replace"' "$SBD_REGISTRY"
+    t_assert '编辑不丢失其他自定义字段' jq -e '.inbounds[0].padding_scheme=="stop=8"' "$SBD_CONFIG"
+    t_run 0 t_entry_uri anytls
 }
 preserve_custom() {
     t_seed
@@ -113,62 +114,53 @@ delete_missing_tag() {
     t_contains "$CASE_TMP/output" '登记 inbound 不存在或重复'
     t_entry_unchanged
 }
-reconcile_drift() {
+rebuild_after_manual_change() {
     t_seed
     t_entry_add anytls
     local id="$NODE_ID" tag
     tag=$(jq -r '.nodes[0].inbound_tag' "$SBD_REGISTRY") || exit 1
     t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .users[0].password="manual-change" else . end)'
-    t_entry_save
-    # 先让重建把漂移节点标成待协调；随后协调应以当前配置为准回灌。
     t_run 0 sbd_apply sbd_export_rebuild
-    t_assert '漂移节点被标记待协调' jq -e '.nodes[0].stale==true' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_entry_reconcile_all
-    t_assert '协调后清除待协调标记' jq -e '.nodes[0].stale!=true' "$SBD_REGISTRY"
-    t_assert '协调后登记跟随当前配置' jq -e '.nodes[0].client.password=="manual-change"' "$SBD_REGISTRY"
-    t_assert '协调后导出可读' test -s "$SBD_EXPORTS/$id.txt"
+    t_assert '重建不再写入漂移状态' jq -e '.nodes[0] | (has("stale") or has("stale_reason") or has("facts_stamp")) | not' "$SBD_REGISTRY"
+    t_assert '重建同步手工配置' jq -e '.nodes[0].client.password=="manual-change"' "$SBD_REGISTRY"
+    t_assert '分享链接使用同步后的凭据' grep -Fq 'manual-change' "$SBD_EXPORTS/$id.txt"
+    t_assert '重建后导出可读' test -s "$SBD_EXPORTS/$id.txt"
 }
-reconcile_ws_utls() {
+rebuild_ws_keeps_utls() {
     t_seed
     t_entry_add vmess_ws
     local id="$NODE_ID" tag
     tag=$(jq -r '.nodes[0].inbound_tag' "$SBD_REGISTRY") || exit 1
     t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .transport.path="/drift" else . end)'
-    t_entry_save
     t_run 0 sbd_apply sbd_export_rebuild
-    t_assert 'WS 漂移节点被标记待协调' jq -e '.nodes[0].stale==true' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_entry_reconcile_all
-    t_assert '协调保留 uTLS Chrome 指纹' jq -e '.nodes[0].client.tls.utls.enabled==true and .nodes[0].client.tls.utls.fingerprint=="chrome"' "$SBD_REGISTRY"
-    t_assert '协调后客户端 JSON 保留 uTLS' jq -e '.outbounds[0].tls.utls.fingerprint=="chrome"' "$SBD_EXPORTS/$id.json"
+    t_assert '重建同步手工 WS 路径' jq -e '.nodes[0].client.transport.path=="/drift"' "$SBD_REGISTRY"
+    t_assert '重建保留 uTLS Chrome 指纹' jq -e '.nodes[0].client.tls.utls.enabled==true and .nodes[0].client.tls.utls.fingerprint=="chrome"' "$SBD_REGISTRY"
+    t_assert '重建后客户端 JSON 同步路径并保留 uTLS' jq -e '.outbounds[0].transport.path=="/drift" and .outbounds[0].tls.utls.fingerprint=="chrome"' "$SBD_EXPORTS/$id.json"
 }
-reconcile_hy2_ports() {
+rebuild_hy2_keeps_ports() {
     t_seed
     t_entry_add hysteria2
     local id="$NODE_ID" tag
     tag=$(jq -r '.nodes[0].inbound_tag' "$SBD_REGISTRY") || exit 1
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_hops '{"server_ports":["20000:20100"]}'
     t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .users[0].password="manual-change" else . end)'
-    t_entry_save
     t_run 0 sbd_apply sbd_export_rebuild
-    t_assert 'Hy2 漂移节点被标记待协调' jq -e '.nodes[0].stale==true' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_entry_reconcile_all
-    t_assert '协调保留端口跳跃' jq -e '.nodes[0].client.server_ports==["20000:20100"]' "$SBD_REGISTRY"
-    t_assert '协调后客户端 JSON 保留端口跳跃' jq -e '.outbounds[0].server_ports==["20000:20100"] or .outbounds[0].server_ports=="20000:20100"' "$SBD_EXPORTS/$id.json"
+    t_assert '重建同步手工 Hysteria2 凭据' jq -e '.nodes[0].client.password=="manual-change"' "$SBD_REGISTRY"
+    t_assert '重建保留端口跳跃' jq -e '.nodes[0].client.server_ports==["20000:20100"]' "$SBD_REGISTRY"
+    t_assert '重建后客户端 JSON 保留端口跳跃' jq -e '.outbounds[0].server_ports==["20000:20100"] or .outbounds[0].server_ports=="20000:20100"' "$SBD_EXPORTS/$id.json"
     t_run 0 t_entry_uri hysteria2
 }
-edit_with_own_drift() {
+delete_after_manual_change() {
     t_seed
     t_entry_add anytls
-    local tag
+    local id="$NODE_ID" tag
     tag=$(jq -r '.nodes[0].inbound_tag' "$SBD_REGISTRY") || exit 1
     t_patch_config --arg tag "$tag" '.inbounds |= map(if .tag==$tag then .users[0].password="manual-change" else . end)'
-    t_entry_save
-    # 本次节点自身与配置不一致时不得被“待协调”掩盖，整次编辑必须回滚。
-    t_run 1 sbd_apply sbd_entry_change "$NODE_ID" password replace
-    t_contains "$CASE_TMP/output" '不一致'
-    t_entry_unchanged
+    t_run 0 sbd_apply sbd_entry_change "$id" delete ''
+    t_assert '手工改配置后仍可删除节点' jq -e '.nodes|length==0' "$SBD_REGISTRY"
+    t_assert '删除后 inbound 已移除' jq -e --arg tag "$tag" '([(.inbounds // [])[]|select(.tag==$tag)]|length)==0' "$SBD_CONFIG"
 }
-cert_path_drift() {
+edit_after_certificate_path_change() {
     t_seed
     t_entry_add anytls
     local id="$NODE_ID" tag cert key alt
@@ -183,25 +175,20 @@ cert_path_drift() {
     # 模拟手工改证书路径：只改 config.json，登记仍指向旧证书。
     t_patch_config --arg tag "$tag" --arg cert "$alt/cert.pem" --arg key "$alt/key.pem" \
         '.inbounds |= map(if .tag==$tag then .tls.certificate_path=$cert | .tls.key_path=$key else . end)'
-    t_entry_save
-    t_run 0 sbd_apply sbd_export_rebuild
-    t_assert '证书路径漂移被标记待协调' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.stale==true' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_entry_reconcile_all
-    t_assert '协调后节点可用新证书路径生成资料' test -s "$SBD_EXPORTS/$id.txt"
-    t_assert '协调后不重复登记同一对证书路径' jq -e --arg cert "$alt/cert.pem" --arg key "$alt/key.pem" '[.tls.certificates[]|select(.certificate_path==$cert and .key_path==$key)]|length==1' "$SBD_REGISTRY"
+    t_run 0 sbd_apply sbd_entry_change "$id" name '证书漂移后的名字'
+    t_assert '手工改证书路径后仍可编辑节点' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.name=="证书漂移后的名字"' "$SBD_REGISTRY"
+    t_assert '编辑不覆盖手工证书路径' jq -e --arg tag "$tag" --arg cert "$alt/cert.pem" --arg key "$alt/key.pem" '.inbounds[]|select(.tag==$tag)|.tls.certificate_path==$cert and .tls.key_path==$key' "$SBD_CONFIG"
 }
-stamp_reuse() {
+rebuild_repeatable() {
     t_seed
     t_entry_add anytls
     t_entry_add vmess_ws
-    local id="$NODE_ID" stamp
-    stamp=$(jq -r --arg id "$id" '.nodes[]|select(.id==$id)|.facts_stamp' "$SBD_REGISTRY") || exit 1
-    [[ -n "$stamp" && "$stamp" != null ]] || { echo '缺少 facts_stamp'; exit 1; }
-    t_entry_save
-    # 配置未变时应直接复用导出，不能再把节点判成漂移。
+    local id="$NODE_ID"
     t_run 0 sbd_apply sbd_export_rebuild
-    t_assert '未改配置时复用导出且不标记漂移' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.stale!=true and .facts_stamp!=null' "$SBD_REGISTRY"
-    t_assert '未改配置时导出逐字节保留' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
+    t_entry_save
+    t_run 0 sbd_apply sbd_export_rebuild
+    t_assert '重复重建导出稳定' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
+    t_assert '重建不产生漂移字段' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|(has("stale") or has("stale_reason") or has("facts_stamp"))|not' "$SBD_REGISTRY"
 }
 cert_content_rotation() {
     t_seed
@@ -219,23 +206,123 @@ cert_content_rotation() {
     cp -- "$alt/key.pem" "$key" || exit 1
     new_sha=$(sbd_entry_cert_sha "$cert") || exit 1
     t_run 0 sbd_apply sbd_export_rebuild
-    t_assert '同路径证书轮换被标记待协调' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.stale==true' "$SBD_REGISTRY"
-    t_assert '同路径证书轮换不继续发布旧 pin' test ! -s "$SBD_EXPORTS/links.txt"
-    t_run 0 sbd_apply sbd_entry_reconcile_all
-    t_assert '协调后分享指纹跟随当前证书' jq -e --arg id "$id" --arg sha "$new_sha" '.nodes[]|select(.id==$id)|.share.certificate_sha256==$sha and .stale!=true' "$SBD_REGISTRY"
+    t_assert '同路径证书轮换后重建跟随新指纹' jq -e --arg id "$id" --arg sha "$new_sha" '.nodes[]|select(.id==$id)|.share.certificate_sha256==$sha' "$SBD_REGISTRY"
+    t_assert '新指纹继续发布到分享清单' test -s "$SBD_EXPORTS/links.txt"
     t_run 0 t_entry_uri anytls
 }
-specialized_create_strict() {
+rebuild_without_config_inbound() {
     t_seed
-    local profile spec
-    sbd_entry_align() { return 1; }
-    for profile in anytls anyreality hysteria2; do
-        spec=$(cat "$ROOT/tests/fixtures/entry-$profile.json") || exit 1
-        t_run 1 sbd_apply sbd_entry_create "$spec"
-        t_contains "$CASE_TMP/output" '拒绝提交'
-        t_unchanged
-        t_assert "$profile 严格导出失败回收证书" test -z "$(find "$SBD_CERT_DIR" -mindepth 1 -maxdepth 1 -type d)"
-    done
+    t_entry_add anytls
+    local id="$NODE_ID"
+    t_patch_config '.inbounds=[]'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '找不到该节点唯一的 inbound'
+    t_assert '同步失败时保留旧导出' test -s "$SBD_EXPORTS/$id.txt"
+    t_entry_unchanged
+}
+edit_with_unrelated_missing_inbound() {
+    t_seed
+    t_entry_add anytls
+    local first="$NODE_ID" second tag before
+    t_entry_add vmess_ws
+    second="$NODE_ID"
+    tag=$(jq -r --arg id "$second" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    before=$(jq -r --arg id "$second" '.nodes[]|select(.id==$id)|.name' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" '.inbounds |= map(select(.tag!=$tag))'
+    t_run 0 sbd_apply sbd_entry_change "$first" name '不相关漂移仍可改名'
+    t_assert '无关节点缺 inbound 不阻塞本次编辑' jq -e --arg id "$first" '.nodes[]|select(.id==$id)|.name=="不相关漂移仍可改名"' "$SBD_REGISTRY"
+    t_assert '无关节点登记不被本次编辑重写' jq -e --arg id "$second" --arg name "$before" '.nodes[]|select(.id==$id)|.name==$name' "$SBD_REGISTRY"
+}
+edit_with_unrelated_broken_pin() {
+    t_seed
+    t_entry_add anytls
+    local first="$NODE_ID" second cert_id link
+    t_entry_add vmess_ws
+    second="$NODE_ID"
+    cert_id=$(jq -r --arg id "$first" '.nodes[]|select(.id==$id)|.certificate_id' "$SBD_REGISTRY") || exit 1
+    jq --arg id "$cert_id" '(.tls.certificates[]|select(.id==$id)).certificate_path="/tmp/missing-cert.pem"' \
+        "$SBD_REGISTRY" > "$CASE_TMP/registry-broken.json" || exit 1
+    cp -- "$CASE_TMP/registry-broken.json" "$SBD_REGISTRY" || exit 1
+    link=$(cat "$SBD_EXPORTS/$first.txt") || exit 1
+    t_entry_save
+    t_run 0 sbd_apply sbd_entry_change "$second" name '无关证书漂移仍可改名'
+    t_assert '无关证书指纹损坏不阻塞本次编辑' jq -e --arg id "$second" '.nodes[]|select(.id==$id)|.name=="无关证书漂移仍可改名"' "$SBD_REGISTRY"
+    t_assert '无关节点旧导出不被定点重建覆盖' cmp -s "$ENTRY_SAVED/exports/$first.txt" "$SBD_EXPORTS/$first.txt"
+    t_assert '无关节点旧链接继续出现在清单' grep -Fxq -- "$link" "$SBD_EXPORTS/links.txt"
+}
+rebuild_hy2_rejects_ed25519_certificate() {
+    t_seed
+    t_entry_add hysteria2
+    local tag alt
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    alt="$CASE_TMP/ed25519"
+    mkdir -p "$alt" || exit 1
+    openssl genpkey -algorithm ED25519 -out "$alt/key.pem" >/dev/null 2>&1 || exit 1
+    openssl req -x509 -new -key "$alt/key.pem" -days 30 \
+        -subj '/CN=node.example.com' -addext 'subjectAltName=DNS:node.example.com' \
+        -out "$alt/cert.pem" >/dev/null 2>&1 || exit 1
+    t_patch_config --arg tag "$tag" --arg cert "$alt/cert.pem" --arg key "$alt/key.pem" \
+        '.inbounds |= map(if .tag==$tag then .tls.certificate_path=$cert | .tls.key_path=$key else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '不能搭配 Ed25519 证书'
+    t_entry_unchanged
+}
+rebuild_hy2_rejects_ed25519_provider() {
+    t_seed
+    t_entry_add hysteria2
+    local tag provider
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    provider=hy2-ed25519
+    t_run 0 sbd_apply sbd_tls_provider_add "$provider" node.example.com ops@example.com \
+        '{"provider":"cloudflare","api_token":"fixture-token"}'
+    t_patch_config --arg tag "$tag" --arg provider "$provider" \
+        '.inbounds |= map(if .tag==$tag then .tls={enabled:true,certificate_provider:$provider,server_name:"node.example.com"} else . end) |
+         .certificate_providers |= map(if .tag==$provider then .key_type="ed25519" else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '不能搭配 Ed25519 ACME provider'
+    t_entry_unchanged
+}
+rebuild_rejects_provider_sni_mismatch() {
+    t_seed
+    t_entry_add anytls
+    local tag provider
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    provider=sni-mismatch
+    t_run 0 sbd_apply sbd_tls_provider_add "$provider" example.com ops@example.com \
+        '{"provider":"cloudflare","api_token":"fixture-token"}'
+    t_patch_config --arg tag "$tag" --arg provider "$provider" \
+        '.inbounds |= map(if .tag==$tag then .tls={enabled:true,certificate_provider:$provider,server_name:"other.example.net"} else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" 'SNI 不在 provider 的签发域名内'
+    t_entry_unchanged
+}
+rebuild_rejects_mtls() {
+    t_seed
+    t_entry_add anytls
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" \
+        '.inbounds |= map(if .tag==$tag then .tls.client_authentication="require" else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '未登记的 TLS 客户端认证或 ECH'
+    t_entry_unchanged
+}
+rebuild_rejects_ech() {
+    t_seed
+    t_entry_add anytls
+    local tag
+    tag=$(jq -r --arg id "$NODE_ID" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
+    t_patch_config --arg tag "$tag" \
+        '.inbounds |= map(if .tag==$tag then .tls.ech={enabled:true} else . end)'
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" '未登记的 TLS 客户端认证或 ECH'
+    t_entry_unchanged
 }
 state_failure() {
     t_seed
@@ -249,7 +336,7 @@ state_failure() {
     t_assert '失败回收新证书' test -z "$(find "$SBD_CERT_DIR" -mindepth 1 -maxdepth 1 -type d)"
 }
 t_case '改名/认证/对外地址统一重建且稳定 ID 不变' edit_identity
-t_case '外部认证漂移拒绝覆盖且保留旧导出' drift_password
+t_case '手工改配置后仍可编辑节点' edit_after_manual_change
 t_case '定点节点编辑保留合法自定义配置' preserve_custom
 t_case '引用中的 inbound 不能删除' delete_referenced
 t_case '删除不带源站 TLS 的 CDN WS 节点' delete_vmess_ws
@@ -257,13 +344,20 @@ t_case '删除不重验无关节点且保留旧导出' delete_with_unrelated_dri
 t_case '无关节点 TLS 漂移不阻塞删除' delete_with_unrelated_tls_drift
 t_case '目标节点 TLS 漂移仍可直接删除' delete_tls_drifted_target
 t_case '登记 inbound 缺失时拒绝删除' delete_missing_tag
-t_case '按当前配置重新协调漂移节点' reconcile_drift
-t_case '协调保留 CDN WS 的 uTLS' reconcile_ws_utls
-t_case '协调保留 Hysteria2 端口跳跃' reconcile_hy2_ports
-t_case '本次节点自身漂移仍拒绝编辑' edit_with_own_drift
-t_case '证书路径漂移可由协调修复且不重复登记' cert_path_drift
-t_case '配置未变时复用校验摘要' stamp_reuse
+t_case '重建同步手工配置并刷新分享链接' rebuild_after_manual_change
+t_case '重建同步 CDN WS 路径并保留 uTLS' rebuild_ws_keeps_utls
+t_case '重建同步 Hysteria2 凭据并保留端口跳跃' rebuild_hy2_keeps_ports
+t_case '手工改配置后仍可删除节点' delete_after_manual_change
+t_case '手工改证书路径后仍可编辑节点' edit_after_certificate_path_change
+t_case '重复重建导出稳定' rebuild_repeatable
 t_case '同路径证书轮换刷新分享指纹' cert_content_rotation
-t_case '新协议创建严格校验本次节点' specialized_create_strict
+t_case '配置缺少 inbound 时重建明确失败并保留旧导出' rebuild_without_config_inbound
+t_case '无关节点缺少 inbound 不阻塞本次编辑' edit_with_unrelated_missing_inbound
+t_case '无关节点证书指纹损坏不阻塞本次编辑且保留旧导出' edit_with_unrelated_broken_pin
+t_case 'Hysteria2 重建拒绝 Ed25519 文件证书' rebuild_hy2_rejects_ed25519_certificate
+t_case 'Hysteria2 重建拒绝 Ed25519 ACME provider' rebuild_hy2_rejects_ed25519_provider
+t_case 'ACME provider SNI 不匹配时重建失败' rebuild_rejects_provider_sni_mismatch
+t_case '未登记的 mTLS 配置重建失败' rebuild_rejects_mtls
+t_case '未登记的 ECH 配置重建失败' rebuild_rejects_ech
 t_case '创建节点 state 失败整组回滚' state_failure
 t_finish
