@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""策略登记的属性测试：任意编辑序列后，登记仍能精确描述配置。"""
+
+import copy
+import itertools
+import json
+import random
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "support"))
+import policy_records as policy  # noqa: E402
+
+
+def config_with_rules(rules):
+    return {
+        "dns": {"rules": [], "servers": []},
+        "route": {"rules": copy.deepcopy(rules)},
+        "inbounds": [],
+        "outbounds": [],
+        "endpoints": [],
+    }
+
+
+def registry():
+    return {"nodes": [], "policy": {}}
+
+
+def assert_aligned(config, state, complete=True):
+    policy.align(config, state)
+    current = policy.array(config, "route_rules")
+    owned = sorted(policy.records(state, "route_rules"), key=lambda rec: rec["index"])
+    if complete:
+        assert [rec["index"] for rec in owned] == list(range(len(current)))
+    for rec in owned:
+        assert current[rec["index"]] == rec["expected"]
+
+
+def rule(ident):
+    return {"domain": ["property-%s.example" % ident]}
+
+
+def test_edit_sequences():
+    for seed in range(80):
+        rng = random.Random(seed)
+        initial = [rule("%d-%d" % (seed, index)) for index in range(8)]
+        config = config_with_rules(initial)
+        state = registry()
+        policy.reconcile(config, state)
+        expected = copy.deepcopy(initial)
+        for step in range(80):
+            owned = policy.records(state, "route_rules")
+            if not owned:
+                action = "add"
+            else:
+                action = rng.choice(("add", "add", "move", "replace", "delete"))
+            if action == "add":
+                position = rng.randrange(len(expected) + 1)
+                ident = "p-%d-%d" % (seed, step)
+                value = rule(ident)
+                policy.edit(
+                    config,
+                    state,
+                    {
+                        "area": "route_rules",
+                        "action": "add",
+                        "id": ident,
+                        "value": value,
+                        "position": position,
+                    },
+                )
+                expected.insert(position, copy.deepcopy(value))
+            else:
+                rec = rng.choice(owned)
+                index = rec["index"]
+                if action == "move":
+                    destination = rng.randrange(len(expected))
+                    policy.edit(
+                        config,
+                        state,
+                        {
+                            "area": "route_rules",
+                            "action": "move",
+                            "id": rec["id"],
+                            "position": destination,
+                        },
+                    )
+                    value = expected.pop(index)
+                    expected.insert(destination, value)
+                elif action == "replace":
+                    value = rule("%d-%d-replaced" % (seed, step))
+                    policy.edit(
+                        config,
+                        state,
+                        {
+                            "area": "route_rules",
+                            "action": "replace",
+                            "id": rec["id"],
+                            "value": value,
+                        },
+                    )
+                    expected[index] = copy.deepcopy(value)
+                else:
+                    policy.edit(
+                        config,
+                        state,
+                        {
+                            "area": "route_rules",
+                            "action": "delete",
+                            "id": rec["id"],
+                        },
+                    )
+                    expected.pop(index)
+            assert policy.array(config, "route_rules") == expected, (
+                seed,
+                step,
+                action,
+            )
+            assert_aligned(config, state)
+
+
+def value_key(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def test_reconcile_is_stable_and_keeps_identity():
+    for seed in range(300):
+        rng = random.Random(10000 + seed)
+        initial = [rule("%d-%d" % (seed, index)) for index in range(rng.randint(0, 16))]
+        config = config_with_rules(initial)
+        state = registry()
+        policy.reconcile(config, state)
+        before_ids = {
+            value_key(rec["expected"]): rec["id"]
+            for rec in policy.records(state, "route_rules")
+        }
+
+        mutated = copy.deepcopy(initial)
+        rng.shuffle(mutated)
+        for _ in range(rng.randint(0, 4)):
+            if mutated and rng.random() < 0.5:
+                mutated.pop(rng.randrange(len(mutated)))
+            else:
+                mutated.insert(
+                    rng.randrange(len(mutated) + 1),
+                    rule("new-%d-%d" % (seed, rng.randrange(100000))),
+                )
+        if mutated and rng.random() < 0.6:
+            mutated.insert(rng.randrange(len(mutated) + 1), copy.deepcopy(rng.choice(mutated)))
+        config["route"]["rules"] = copy.deepcopy(mutated)
+
+        policy.reconcile(config, state)
+        assert_aligned(config, state)
+        after = {value_key(rec["expected"]): rec["id"] for rec in policy.records(state, "route_rules")}
+        for key, ident in before_ids.items():
+            if sum(value_key(value) == key for value in mutated) == 1:
+                assert after[key] == ident, (seed, key, ident, after.get(key))
+
+        first = copy.deepcopy(state)
+        policy.reconcile(config, state)
+        assert state == first, (seed, "reconcile 非幂等")
+
+
+def test_reconcile_exhaustive_orderings():
+    values = [rule("perm-%d" % index) for index in range(5)]
+    for length in range(len(values) + 1):
+        for ordering in itertools.permutations(values[:length]):
+            config = config_with_rules(ordering)
+            state = registry()
+            policy.reconcile(config, state)
+            assert_aligned(config, state)
+            first = copy.deepcopy(state)
+            policy.reconcile(config, state)
+            assert state == first
+
+
+def test_reference_closure():
+    base = {
+        "dns": {
+            "servers": [{"tag": "dns-direct", "type": "udp", "server": "1.1.1.1"}],
+            "rules": [],
+        },
+        "outbounds": [
+            {"tag": "direct", "type": "direct"},
+            {"tag": "proxy", "type": "socks", "server": "127.0.0.1", "server_port": 1080},
+        ],
+        "route": {
+            "rule_set": [
+                {
+                    "tag": "geosite",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://example.com/geosite.srs",
+                }
+            ],
+            "rules": [
+                {
+                    "domain": ["example.com"],
+                    "outbound": "proxy",
+                    "rule_set": ["geosite"],
+                }
+            ],
+            "final": "direct",
+        },
+    }
+    policy.references(base)
+
+    broken = copy.deepcopy(base)
+    broken["outbounds"] = [item for item in broken["outbounds"] if item["tag"] != "proxy"]
+    try:
+        policy.references(broken)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("缺失 outbound 引用未被拒绝")
+
+    broken = copy.deepcopy(base)
+    broken["route"]["rule_set"] = []
+    try:
+        policy.references(broken)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("缺失 rule_set 引用未被拒绝")
+
+    cyclic = copy.deepcopy(base)
+    cyclic["outbounds"] = [
+        {"tag": "a", "type": "socks", "server": "1.1.1.1", "server_port": 1, "detour": "b"},
+        {"tag": "b", "type": "socks", "server": "1.1.1.1", "server_port": 1, "detour": "a"},
+    ]
+    cyclic["route"]["rules"] = []
+    cyclic["route"]["rule_set"] = []
+    cyclic["route"]["final"] = "a"
+    try:
+        policy.references(cyclic)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("detour 环未被拒绝")
+
+    bootstrap = {
+        "dns": {"servers": [{"tag": "remote", "type": "udp", "server": "dns.example"}]},
+    }
+    try:
+        policy.references(bootstrap)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("域名 DNS 上游缺少 bootstrap 未被拒绝")
+
+    ordered = {
+        "dns": {
+            "servers": [{"tag": "dns-direct", "type": "udp", "server": "1.1.1.1"}],
+            "rules": [{"action": "respond", "server": "dns-direct"}],
+        }
+    }
+    try:
+        policy.references(ordered)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("respond 缺少前置 evaluate 未被拒绝")
+
+
+def test_prepend_defaults_is_idempotent():
+    defaults = [
+        {"action": "sniff"},
+        {"action": "route", "outbound": "direct"},
+    ]
+    config = config_with_rules([rule("kept")])
+    state = registry()
+    policy.reconcile(config, state)
+    policy.prepend_defaults(config, state, defaults)
+    first = copy.deepcopy(config)
+    policy.prepend_defaults(config, state, defaults)
+    assert config == first
+    assert_aligned(config, state, complete=False)
+
+
+def main():
+    test_edit_sequences()
+    test_reconcile_is_stable_and_keeps_identity()
+    test_reconcile_exhaustive_orderings()
+    test_reference_closure()
+    test_prepend_defaults_is_idempotent()
+    print("policy-properties ok: 编辑序列, 重排幂等, 穷举重排, 引用闭包, 默认规则幂等")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

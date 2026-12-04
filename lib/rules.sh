@@ -756,12 +756,6 @@ sbd_policy_pick() {
     SBD_REPLY=$(jq -r --argjson i "$((SBD_REPLY-1))" '.[$i] | if type=="string" then . else (.id // .tag) end' <<< "$values") || return 1
 }
 
-sbd_policy_choose() {
-    local area="$1" values
-    values=$(jq -c --arg area "$area" '.policy[$area] // []' "$SBD_REGISTRY") || return 1
-    sbd_policy_pick "$values" '选择托管对象'
-}
-
 sbd_policy_target() {
     local kind="$1" mode="${2:-manual}" values config="$SBD_CONFIG"
     [[ -f "$config" ]] || config="$SBD_APP/presets/base.json"

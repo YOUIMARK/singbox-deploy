@@ -28,6 +28,16 @@ SS_METHODS = {
     "2022-blake3-aes-256-gcm",
     "2022-blake3-chacha20-poly1305",
 }
+TLS_ONLY_PARAMS = {
+    "sni",
+    "peer",
+    "servername",
+    "fp",
+    "alpn",
+    "insecure",
+    "allowinsecure",
+    "skip-cert-verify",
+}
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -808,7 +818,20 @@ def vmess_build(
         if utls:
             tls["utls"] = utls
         outbound["tls"] = tls
-    elif tls_mode not in ("", "none"):
+    elif tls_mode in ("", "none"):
+        present = []
+        for name in TLS_ONLY_PARAMS:
+            if name not in params or empty_value(params[name]):
+                continue
+            if name in ("insecure", "allowinsecure", "skip-cert-verify") and str(
+                params[name]
+            ).strip().lower() in ("0", "false", "no", "off"):
+                continue
+            present.append(name)
+        present.sort()
+        if present:
+            fail("VMess 未启用 TLS，却包含 TLS 参数: %s" % ", ".join(present))
+    else:
         fail("VMess 只支持 TLS 或明文传输")
     transport = transport_value(kind, params, host, sni)
     if transport:
@@ -1282,11 +1305,6 @@ def parse_many_collect(text, depth=0, skip_errors=False, prefix=""):
             else:
                 raise
     return results, failures
-
-
-def parse_many(text, depth=0):
-    results, _ = parse_many_collect(text, depth)
-    return results
 
 
 def result_item(result):
