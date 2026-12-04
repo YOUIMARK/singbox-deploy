@@ -123,6 +123,42 @@ def test_tls_fields_are_not_silently_dropped():
     )
 
 
+def test_vmess_legacy_alias_consistency():
+    payload = vmess_payload()
+    payload.update({"insecure": False, "allowinsecure": True})
+    must_reject(legacy_link(payload), "VMess JSON insecure=false 与 allowinsecure=true")
+
+    payload = vmess_payload()
+    payload.update(
+        {"insecure": False, "allowinsecure": False, "skip-cert-verify": True}
+    )
+    must_reject(legacy_link(payload), "VMess JSON false/true 别名冲突")
+
+    payload = vmess_payload()
+    payload.update(
+        {"insecure": False, "allowinsecure": False, "skip-cert-verify": False}
+    )
+    result = must_parse(legacy_link(payload), "VMess JSON 全 false 别名")
+    assert "tls" not in result[1]
+
+    payload = vmess_payload()
+    payload.update(
+        {
+            "tls": "tls",
+            "insecure": True,
+            "allowinsecure": True,
+            "skip-cert-verify": True,
+        }
+    )
+    result = must_parse(legacy_link(payload), "VMess JSON 全 true 别名")
+    assert result[1]["tls"]["insecure"] is True
+
+    for invalid in (2, "maybe", [], {}):
+        payload = vmess_payload()
+        payload["insecure"] = invalid
+        must_reject(legacy_link(payload), "VMess JSON 非法 insecure=%r" % (invalid,))
+
+
 def test_ss_password_roundtrip():
     rng = random.Random(20261204)
     alphabet = string.ascii_letters + string.digits + ":/@+ =%?&_-.~"
@@ -216,11 +252,14 @@ def test_mutations_only_fail_as_link_errors():
 def main():
     test_alter_id()
     test_tls_fields_are_not_silently_dropped()
+    test_vmess_legacy_alias_consistency()
     test_ss_password_roundtrip()
     test_hysteria2_port_ranges()
     test_query_order_is_stable()
     test_mutations_only_fail_as_link_errors()
-    print("link-properties ok: alterId, TLS 无损, SS 密码, Hy2 端口, 查询顺序, 变异")
+    print(
+        "link-properties ok: alterId, TLS 无损, 旧版别名, SS 密码, Hy2 端口, 查询顺序, 变异"
+    )
     return 0
 
 
