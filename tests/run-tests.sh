@@ -24,7 +24,8 @@ for file in "$ROOT"/install.sh "$ROOT"/singbox-deploy.sh "$ROOT"/lib/*.sh "$ROOT
     bash -n "$file" || { printf '失败: Bash 语法 %s\nSUMMARY pass=0 fail=1\n' "$file" >&2; exit 1; }
 done
 # 重型套件：真实核心 Schema/check、真实服务操作或 DNS 竞速，单套件 40 秒以上（合计约 40 分钟）。
-# 默认跳过，只跑轻量套件（约 4-5 分钟）；发版或改动核心事务时用 SBD_TEST_FULL=1 跑完整回归。
+# 默认跳过，只跑轻量套件（默认 4 路并行）；发版或改动核心事务时用 SBD_TEST_FULL=1 跑完整回归
+# （完整回归默认串行；可显式设置 SBD_TEST_JOBS 控制并发）。
 SLOW_SUITES=(
     contracts/apply.sh
     contracts/classic.sh
@@ -45,7 +46,28 @@ SLOW_SUITES=(
     alignment/uninstall.sh
 )
 LOGS=$(mktemp -d "${TMPDIR:-/tmp}/singbox-runner.XXXXXX") || exit 1
-trap 'case "$LOGS" in "${TMPDIR:-/tmp}"/singbox-runner.*) rm -rf -- "$LOGS" ;; esac' EXIT
+TEST_BIN_DIR=
+case "$SBD_TEST_BIN" in
+    /mnt/*)
+        # WSL 的 /mnt 走 9p；394 次核心启动会放大跨文件系统开销。
+        TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/singbox-test-bin.XXXXXX") || exit 1
+        if cp -- "$SBD_TEST_BIN" "$TEST_BIN_DIR/sing-box" 2>/dev/null &&
+            chmod 700 "$TEST_BIN_DIR/sing-box" 2>/dev/null; then
+            SBD_TEST_BIN="$TEST_BIN_DIR/sing-box"
+            export SBD_TEST_BIN
+            printf '测试核心已复制到原生文件系统: %s\n' "$TEST_BIN_DIR/sing-box"
+        else
+            rm -rf -- "$TEST_BIN_DIR"
+            TEST_BIN_DIR=
+        fi
+        ;;
+esac
+cleanup() {
+    case "${LOGS:-}" in "${TMPDIR:-/tmp}"/singbox-runner.*) rm -rf -- "$LOGS" ;; esac
+    case "${TEST_BIN_DIR:-}" in "${TMPDIR:-/tmp}"/singbox-test-bin.*) rm -rf -- "$TEST_BIN_DIR" ;; esac
+}
+trap cleanup EXIT
+SUITES=()
 for suite in "$ROOT"/tests/contracts/*.sh "$ROOT"/tests/alignment/*.sh; do
     rel=${suite#"$ROOT"/tests/}
     if [[ "${SBD_TEST_FULL:-0}" != 1 ]]; then
@@ -57,16 +79,42 @@ for suite in "$ROOT"/tests/contracts/*.sh "$ROOT"/tests/alignment/*.sh; do
             fi
         done
     fi
-    rc=0
-    bash "$suite" > "$LOGS/suite.log" 2>&1 || rc=$?
-    cat "$LOGS/suite.log"
-    summary=$(tail -n 1 "$LOGS/suite.log")
+    SUITES+=("$rel")
+done
+
+JOBS=${SBD_TEST_JOBS:-4}
+if [[ "${SBD_TEST_FULL:-0}" = 1 && -z "${SBD_TEST_JOBS:-}" ]]; then JOBS=1; fi
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { printf '失败: SBD_TEST_JOBS 必须是正整数\n' >&2; exit 1; }
+
+if (( JOBS == 1 )); then
+    for rel in "${SUITES[@]}"; do
+        bash "$ROOT/tests/$rel" > "$LOGS/current.log" 2>&1
+        printf '%s\n' "$?" > "$LOGS/current.rc"
+        mv -- "$LOGS/current.log" "$LOGS/${rel//\//__}.log" || exit 1
+        mv -- "$LOGS/current.rc" "$LOGS/${rel//\//__}.rc" || exit 1
+    done
+else
+    for rel in "${SUITES[@]}"; do
+        while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n; done
+        (
+            bash "$ROOT/tests/$rel" > "$LOGS/${rel//\//__}.log" 2>&1
+            printf '%s\n' "$?" > "$LOGS/${rel//\//__}.rc"
+        ) &
+    done
+    wait
+fi
+
+for rel in "${SUITES[@]}"; do
+    log="$LOGS/${rel//\//__}.log"
+    cat "$log"
+    rc=$(cat "$LOGS/${rel//\//__}.rc")
+    summary=$(tail -n 1 "$log")
     if [[ "$summary" =~ ^SUMMARY\ pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
         passed="${BASH_REMATCH[1]}" failed="${BASH_REMATCH[2]}"
         PASS=$((PASS + passed)) FAIL=$((FAIL + failed))
         if [[ "$rc" != 0 && "$failed" = 0 ]]; then FAIL=$((FAIL + 1)); fi
     else
-        printf '失败: 套件异常结束: %s\n' "$suite"
+        printf '失败: 套件异常结束: %s\n' "$rel"
         FAIL=$((FAIL + 1))
     fi
 done

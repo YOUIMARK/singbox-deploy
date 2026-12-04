@@ -28,6 +28,16 @@ SS_METHODS = {
     "2022-blake3-aes-256-gcm",
     "2022-blake3-chacha20-poly1305",
 }
+TLS_ONLY_PARAMS = {
+    "sni",
+    "peer",
+    "servername",
+    "fp",
+    "alpn",
+    "insecure",
+    "allowinsecure",
+    "skip-cert-verify",
+}
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -262,6 +272,34 @@ def bool_param(params, names, label, default=None):
     if value in ("0", "false", "no", "off"):
         return False
     fail("%s只能为 0/1/true/false" % label)
+
+
+def legacy_bool_alias(data, names, label):
+    values = []
+    for name in names:
+        if name not in data or data[name] is None or data[name] == "":
+            continue
+        raw = data[name]
+        if isinstance(raw, bool):
+            value = raw
+        elif isinstance(raw, int) and raw in (0, 1):
+            value = bool(raw)
+        elif isinstance(raw, str):
+            normalized = raw.strip().lower()
+            if normalized in ("1", "true", "yes", "on"):
+                value = True
+            elif normalized in ("0", "false", "no", "off"):
+                value = False
+            else:
+                fail("%s只能为 0/1/true/false" % label)
+        else:
+            fail("%s只能为 0/1/true/false" % label)
+        values.append(value)
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        fail("%s参数冲突" % label)
+    return values[0]
 
 
 def int_param(params, names, label, minimum=1, maximum=999999999):
@@ -808,7 +846,20 @@ def vmess_build(
         if utls:
             tls["utls"] = utls
         outbound["tls"] = tls
-    elif tls_mode not in ("", "none"):
+    elif tls_mode in ("", "none"):
+        present = []
+        for name in TLS_ONLY_PARAMS:
+            if name not in params or empty_value(params[name]):
+                continue
+            if name in ("insecure", "allowinsecure", "skip-cert-verify") and str(
+                params[name]
+            ).strip().lower() in ("0", "false", "no", "off"):
+                continue
+            present.append(name)
+        present.sort()
+        if present:
+            fail("VMess 未启用 TLS，却包含 TLS 参数: %s" % ", ".join(present))
+    else:
         fail("VMess 只支持 TLS 或明文传输")
     transport = transport_value(kind, params, host, sni)
     if transport:
@@ -900,13 +951,11 @@ def parse_vmess_legacy(raw, fragment):
         value = data.get(key)
         if value not in (None, ""):
             params[key] = str(value)
-    insecure = None
-    for name in ("insecure", "allowinsecure", "skip-cert-verify"):
-        if name in data and not empty_value(data[name]):
-            insecure = data[name]
-            break
+    insecure = legacy_bool_alias(
+        data, ("insecure", "allowinsecure", "skip-cert-verify"), "VMess insecure"
+    )
     if insecure is not None:
-        params["insecure"] = "1" if insecure in (True, 1, "1", "true") else "0"
+        params["insecure"] = "1" if insecure else "0"
     if data.get("packetencoding"):
         params["packetencoding"] = str(data["packetencoding"])
     outbound = vmess_build(
@@ -1282,11 +1331,6 @@ def parse_many_collect(text, depth=0, skip_errors=False, prefix=""):
             else:
                 raise
     return results, failures
-
-
-def parse_many(text, depth=0):
-    results, _ = parse_many_collect(text, depth)
-    return results
 
 
 def result_item(result):

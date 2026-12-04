@@ -120,14 +120,3 @@ t_edit_debug() {
     mv -- "$1/edit.json" "$1/config.json" || return 1
     printf '新链接\n' > "$1/exports/node.txt" || return 1
 }
-
-t_gate() {
-    local action="$1"
-    t_fresh
-    cp -- "$SBD_STATE" "$CASE_TMP/state-before" || exit 1
-    t_run 1 "$action"
-    t_contains "$CASE_TMP/output" '尚未实现'
-    t_absent "$CASE_TMP/output" '[成功]'
-    t_assert '未实现入口不改 state' cmp -s "$SBD_STATE" "$CASE_TMP/state-before"
-    t_assert '未实现入口不创建配置' test ! -e "$SBD_CONFIG"
-}

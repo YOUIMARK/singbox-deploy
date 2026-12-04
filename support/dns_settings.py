@@ -32,12 +32,6 @@ PRESET_TAGS = {
 }
 RACE_GROUP = "dns.default.race"
 
-
-def default_config():
-    with (Path(__file__).resolve().parent.parent / "presets/base.json").open(encoding="utf-8") as stream:
-        return json.load(stream)
-
-
 # evaluate 先并发发起查询，respond 按 NOERROR/NXDOMAIN 竞争；两种 rcode 都要覆盖，
 # 否则负响应无法参与竞速。
 def race_rules(tags):

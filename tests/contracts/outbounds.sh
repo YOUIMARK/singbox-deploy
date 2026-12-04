@@ -454,6 +454,28 @@ chinese_tag_contract() {
     t_run 0 sbd_check_config
 }
 
+legacy_alias_contract() {
+    local json payload
+    json=$(jq -cn '{
+        v:"2",ps:"alias-conflict",add:"example.com",port:"443",
+        id:"899954a1-86c4-4db7-b7a3-8b6f196a890e",aid:"0",scy:"auto",
+        net:"tcp",type:"none",tls:"",insecure:false,allowinsecure:true
+    }') || exit 1
+    payload=$(printf '%s' "$json" | openssl base64 -A) || exit 1
+    t_run 1 parse_link "vmess://$payload"
+    t_contains "$CASE_TMP/output" 'VMess insecure参数冲突'
+
+    json=$(jq -cn '{
+        v:"2",ps:"alias-all-false",add:"example.com",port:"443",
+        id:"899954a1-86c4-4db7-b7a3-8b6f196a890e",aid:"0",scy:"auto",
+        net:"tcp",type:"none",tls:"",insecure:false,
+        allowinsecure:false,"skip-cert-verify":false
+    }') || exit 1
+    payload=$(printf '%s' "$json" | openssl base64 -A) || exit 1
+    t_run 0 parse_link "vmess://$payload"
+    t_assert '全 false 旧版别名保持兼容' jq -e '.outbound.tls == null' "$CASE_TMP/output"
+}
+
 base64_non_vmess_contract() {
     t_seed
     local blob
@@ -581,6 +603,7 @@ t_case '批量解析跳过失败项并添加成功项' batch_skip_invalid_contra
 t_case '控制字符不回显到终端' control_character_contract
 t_case '空格/换行/中英文逗号分号分隔批量解析' separator_batch_contract
 t_case 'VMess ps 中文默认 tag' chinese_tag_contract
+t_case '旧式 VMess TLS 别名冲突拒绝且全 false 兼容' legacy_alias_contract
 t_case '非 VMess 整串 Base64 与不支持协议拒绝' base64_non_vmess_contract
 t_case 'v2rayN 导出格式兼容补充' v2rayn_formats_contract
 t_case '批量内 tag 重复可重新命名，候选重复整批拒绝' batch_tag_conflict_contract

@@ -57,6 +57,15 @@ check_boundary() {
     t_run 0 sbd_prepare_config "$CASE_TMP/stage"
     t_assert '坏引用未被手工改写' jq -e '.route.final=="missing-outbound"' "$CASE_TMP/stage/config.json"
 }
+
+schema_cache_failure() {
+    t_fresh
+    printf '%s\n' '{"$schema":"https://json-schema.org/draft/2020-12/schema","type":42}' > "$CASE_TMP/schema.json" || exit 1
+    printf '%s\n' '{}' > "$CASE_TMP/config.json" || exit 1
+    t_run 1 sbd_validate_schema "$CASE_TMP/schema.json" "$CASE_TMP/config.json"
+    t_run 1 sbd_validate_schema "$CASE_TMP/schema.json" "$CASE_TMP/config.json"
+    t_contains "$CASE_TMP/output" 'Schema 校验无法完成'
+}
 cleartext_persisted_urls() {
     t_seed
     mkdir "$CASE_TMP/stage" || exit 1
@@ -100,5 +109,6 @@ t_case 'Python 不从当前目录导入模块' python_cwd_isolation
 t_case '真实 check 拒绝非法 SS2022 密钥' semantic_failure
 t_case '如实记录 check 对路由引用的边界' check_boundary
 t_case '已有 HTTP 规则集和 ACME-DNS 配置被拒绝' cleartext_persisted_urls
+t_case 'Schema 元校验缓存不吞掉非法 Schema' schema_cache_failure
 t_case '旧核心与缺核心明确拒绝' version_gate
 t_finish
