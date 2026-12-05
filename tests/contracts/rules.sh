@@ -85,6 +85,14 @@ menu_add_remote() {
     t_run 0 sbd_rules_menu <<< $'5\n0'
     t_contains "$CASE_TMP/output" 'geosite-cn  remote binary'
 }
+menu_add_remote_default_exclamation() {
+    t_policy_seed
+    t_run 0 sbd_rules_menu <<< $'6\n2\nhttps://example.com/geosite/category-ai-!cn.srs\n\ny\n0'
+    t_contains "$CASE_TMP/output" '规则集 category-ai-!cn 已添加'
+    t_assert '自定义链接默认名称保留感叹号' jq -e '
+        .route.rule_set[0] | .tag=="category-ai-!cn"
+        and .url=="https://example.com/geosite/category-ai-!cn.srs"' "$SBD_CONFIG"
+}
 menu_add_preset() {
     t_policy_seed
     t_run 0 sbd_rules_menu <<< $'6\n1\n4\ny\n0'
@@ -104,6 +112,15 @@ menu_add_named_preset() {
         ]' "$SBD_CONFIG"
     t_assert '预设名称逐条登记归属' jq -e '[.policy.rule_sets[].id]==["geosite-openai","geosite-github"]' "$SBD_REGISTRY"
     t_assert '预设名称共用核心缓存' jq -e '.experimental.cache_file.enabled==true and (.route.rule_set|length)==2' "$SBD_CONFIG"
+}
+menu_add_named_preset_exclamation() {
+    t_policy_seed
+    t_run 0 sbd_rules_menu <<< $'6\n4\ncategory-ai-!cn\ny\n0'
+    t_contains "$CASE_TMP/output" '规则集 geosite-category-ai-!cn 已添加'
+    t_assert '预设名称中的感叹号保留到 tag 与地址' jq -e '
+        .route.rule_set[0] | .tag=="geosite-category-ai-!cn"
+        and .url=="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ai-!cn.srs"' "$SBD_CONFIG"
+    t_assert '感叹号规则集登记为同一标识' jq -e '.policy.rule_sets[0].id=="geosite-category-ai-!cn"' "$SBD_REGISTRY"
 }
 menu_add_geoip_preset() {
     t_policy_seed
@@ -257,8 +274,10 @@ t_case '路由规则 CRUD、稳定关联和无私有配置字段' route_contract
 t_case '省略 type 的原生 inline 规则集引用与删除' inline_contract
 t_case '自定义域名/IP 输入归一化与拒绝协议路径通配符' route_input_contract
 t_case '菜单添加远端规则集、缓存与归属登记' menu_add_remote
+t_case '菜单自定义链接默认名称保留感叹号' menu_add_remote_default_exclamation
 t_case '菜单按预设目录添加规则集' menu_add_preset
 t_case '菜单按预设名称添加 MetaCubeX 规则集' menu_add_named_preset
+t_case '菜单保留预设名称中的感叹号' menu_add_named_preset_exclamation
 t_case '菜单按 GeoIP 预设名称添加 MetaCubeX 规则集' menu_add_geoip_preset
 t_case '被规则引用的规则集拒绝删除，解除后真实删除' menu_delete_referenced
 t_case '菜单用脚本与手工规则集添加路由规则' menu_add_route_rule_set

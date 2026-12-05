@@ -169,9 +169,20 @@ sbd_rule_set_prepare() {
     SBD_RULE_OLD="$old"
 }
 
+sbd_rule_set_tag_valid() {
+    [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_.@!-]{0,63}$ ]]
+}
+
+sbd_rule_set_tag() {
+    sbd_rule_set_tag_valid "$1" || {
+        _error '规则集标识须以字母开头，只含字母、数字、点、横线、下划线、@ 或感叹号，最长 64 字符'
+        return 1
+    }
+}
+
 sbd_rule_set() {
     local stage="$1" action="$2" tag="$3" value="${4:-}" origin="${5:-}"
-    sbd_tls_tag "$tag" || return 1
+    sbd_rule_set_tag "$tag" || return 1
     sbd_policy_begin "$stage" || return 1
     sbd_rule_set_prepare "$stage" "$action" "$tag" "$value" "$origin" || return 1
     sbd_policy_bundle "$stage" edit "$SBD_RULE_REQUEST" || return 1
@@ -187,7 +198,7 @@ sbd_rule_sets_add() {
     sbd_policy_begin "$stage" || return 1
     for ((i=0; i<count; i++)); do
         tag=$(jq -er --argjson i "$i" '.[$i].tag' <<< "$entries") || return 1
-        sbd_tls_tag "$tag" || return 1
+        sbd_rule_set_tag "$tag" || return 1
         value=$(jq -ce --argjson i "$i" '.[$i].value' <<< "$entries") || { _error '规则集定义不是 JSON'; return 1; }
         origin=$(jq -ce --argjson i "$i" '.[$i].origin // {}' <<< "$entries") || { _error '规则集来源不是 JSON'; return 1; }
         sbd_rule_set_prepare "$stage" add "$tag" "$value" "$origin" || return 1
@@ -229,8 +240,8 @@ sbd_rule_geosite_tag() {
         _error 'geosite 名称只能包含字母、数字、下划线、@、点、感叹号和横线'
         return 1
     }
-    slug="${name//[^A-Za-z0-9_.-]/-}"
-    if [[ "$slug" != "$name" ]] || (( ${#slug} > 55 )); then
+    slug="$name"
+    if (( ${#slug} > 55 )); then
         digest=$(printf '%s' "$name" | openssl dgst -sha256 -r | cut -c1-12) || return 1
         slug="${slug:0:43}-$digest"
     fi
@@ -247,8 +258,8 @@ sbd_rule_geoip_tag() {
         _error 'geoip 名称只能包含字母、数字、下划线、@、点、感叹号和横线'
         return 1
     }
-    slug="${name//[^A-Za-z0-9_.-]/-}"
-    if [[ "$slug" != "$name" ]] || (( ${#slug} > 55 )); then
+    slug="$name"
+    if (( ${#slug} > 55 )); then
         digest=$(printf '%s' "$name" | openssl dgst -sha256 -r | cut -c1-12) || return 1
         slug="${slug:0:43}-$digest"
     fi
@@ -387,11 +398,11 @@ sbd_rule_set_prompt() {
         default="${default%%#*}"
         default="${default##*/}"
         default="${default%.*}"
-        [[ "$default" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,63}$ ]] || default=''
+        sbd_rule_set_tag_valid "$default" || default=''
         while true; do
             if [[ -n "$default" ]]; then sbd_entry_default '规则集名称' "$default" || return $?; else sbd_read_required '规则集名称' || return $?; fi
             tag="$SBD_REPLY"
-            sbd_tls_tag "$tag" && break
+            sbd_rule_set_tag "$tag" && break
         done
     fi
     if [[ "$source" = remote ]]; then
