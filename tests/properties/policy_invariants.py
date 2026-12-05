@@ -176,6 +176,38 @@ def test_reconcile_exhaustive_orderings():
             assert state == first
 
 
+def test_reconcile_duplicate_identity():
+    original = {"rules": [{"port": 443, "domain": ["a.example", "b.example"]}]}
+    equivalent = {"rules": [{"domain": ["a.example", "b.example"], "port": 443.0}]}
+    reordered = {"rules": [{"port": 443, "domain": ["b.example", "a.example"]}]}
+    previous = (original, equivalent, original, reordered)
+    for positions in itertools.product(range(3), repeat=len(previous)):
+        owned = [
+            {"id": f"old-{order}", "index": index, "expected": value, "group": f"group-{order}"}
+            for order, (index, value) in enumerate(zip(positions, previous))
+        ]
+        for current in itertools.product((equivalent, reordered, rule("new")), repeat=3):
+            remaining = list(owned)
+            expected = []
+            for index, value in enumerate(current):
+                matches = [rec for rec in remaining if rec["expected"] == value]
+                matched = next((rec for rec in matches if rec["index"] == index), None)
+                if matched is None and matches:
+                    matched = matches[0]
+                if matched is not None:
+                    remaining.remove(matched)
+                expected.append((matched["id"], matched["group"]) if matched else (None, None))
+
+            config = config_with_rules(list(current))
+            state = {"policy": {"route_rules": copy.deepcopy(owned)}}
+            policy.reconcile(config, state)
+            actual = [
+                (rec["id"] if rec["id"].startswith("old-") else None, rec.get("group"))
+                for rec in policy.records(state, "route_rules")
+            ]
+            assert actual == expected, (positions, current, actual, expected)
+
+
 def test_reference_closure():
     base = {
         "dns": {
@@ -283,9 +315,10 @@ def main():
     test_edit_sequences()
     test_reconcile_is_stable_and_keeps_identity()
     test_reconcile_exhaustive_orderings()
+    test_reconcile_duplicate_identity()
     test_reference_closure()
     test_prepend_defaults_is_idempotent()
-    print("policy-properties ok: 编辑序列, 重排幂等, 穷举重排, 引用闭包, 默认规则幂等")
+    print("policy-properties ok: 编辑序列, 重排幂等, 穷举重排, 重复规则身份, 引用闭包, 默认规则幂等")
     return 0
 
 

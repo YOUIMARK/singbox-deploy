@@ -6,6 +6,7 @@ import ipaddress
 import json
 import secrets
 import sys
+from collections import OrderedDict, defaultdict
 
 
 AREAS = {
@@ -29,14 +30,17 @@ def records(registry, area):
     return registry.setdefault("policy", {}).setdefault(area, [])
 
 
-def locate(config, area, record):
+def locate(config, area, record, by_tag=None):
     values = array(config, area)
     if area in POSITIONAL:
         index = record["index"]
         if not isinstance(index, int) or index < 0 or index >= len(values):
             raise ValueError("规则位置已变化，请重新进入分流设置刷新列表")
         return values[index]
-    found = [v for v in values if v.get("tag") == record["id"]]
+    if by_tag is None:
+        found = [v for v in values if v.get("tag") == record["id"]]
+    else:
+        found = by_tag.get(record["id"], ())
     if len(found) != 1:
         raise ValueError("配置标识缺失或重复，请检查配置后重试")
     return found[0]
@@ -44,8 +48,16 @@ def locate(config, area, record):
 
 def align(config, registry):
     for area in AREAS:
+        owned = records(registry, area)
+        by_tag = None
+        if owned and area not in POSITIONAL:
+            by_tag = defaultdict(list)
+            for value in array(config, area):
+                tag = value.get("tag")
+                if isinstance(tag, str):
+                    by_tag[tag].append(value)
         ids, indexes = set(), set()
-        for rec in records(registry, area):
+        for rec in owned:
             if rec["id"] in ids:
                 raise ValueError("托管登记 ID 重复")
             ids.add(rec["id"])
@@ -53,7 +65,7 @@ def align(config, registry):
                 if rec["index"] in indexes:
                     raise ValueError("托管规则位置登记重复")
                 indexes.add(rec["index"])
-            actual = locate(config, area, rec)
+            actual = locate(config, area, rec, by_tag)
             if actual != rec["expected"]:
                 fields = sorted(
                     key
@@ -65,6 +77,38 @@ def align(config, registry):
                 )
 
 
+def rule_key(value):
+    """保留 JSON 值的相等语义：对象键无序，数组有序，数值按 Python 比较。"""
+    if isinstance(value, dict):
+        return frozenset((key, rule_key(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return tuple(map(rule_key, value))
+    return value
+
+
+def match_rules(values, owned):
+    by_content = defaultdict(OrderedDict)
+    by_position = defaultdict(list)
+    for order, rec in enumerate(owned):
+        key = rule_key(rec.get("expected"))
+        by_content[key][order] = rec
+        by_position[key, rec["index"]].append(order)
+
+    for index, actual in enumerate(values):
+        key = rule_key(actual)
+        remaining = by_content.get(key)
+        if not remaining:
+            yield None
+            continue
+        # 同内容先匹配原位置，再取登记顺序中最早且尚未匹配的记录。
+        same_position = by_position.get((key, index), ())
+        order = next((order for order in same_position if order in remaining), None)
+        if order is None:
+            yield remaining.popitem(last=False)[1]
+        else:
+            yield remaining.pop(order)
+
+
 def reconcile(config, registry):
     """以当前配置重建策略登记；规则按内容匹配，不把旧位置当作身份。"""
     config = copy.deepcopy(config)
@@ -72,14 +116,9 @@ def reconcile(config, registry):
         values, owned = array(config, area), records(registry, area)
         updated = []
         if area in POSITIONAL:
-            remaining = list(owned)
             reserved = {r["id"] for r in owned}
-            for index, actual in enumerate(values):
-                matches = [r for r in remaining if r.get("expected") == actual]
-                # 重复规则先保留原位置，再按登记顺序逐一匹配。
-                rec = next((r for r in matches if r["index"] == index), matches[0] if matches else None)
+            for index, (actual, rec) in enumerate(zip(values, match_rules(values, owned))):
                 if rec is not None:
-                    remaining.remove(rec)
                     rec = copy.deepcopy(rec)
                 else:
                     ident = "rule." + secrets.token_hex(8)
@@ -90,6 +129,9 @@ def reconcile(config, registry):
                 rec.update(index=index, expected=copy.deepcopy(actual))
                 updated.append(rec)
         else:
+            by_id = defaultdict(list)
+            for rec in owned:
+                by_id[rec["id"]].append(rec)
             seen = set()
             for actual in values:
                 if area == "endpoints" and actual.get("type") != "wireguard":
@@ -102,7 +144,7 @@ def reconcile(config, registry):
                 if ident in seen:
                     raise ValueError(f"{area} 存在重复 tag，无法同步登记")
                 seen.add(ident)
-                matches = [r for r in owned if r["id"] == ident]
+                matches = by_id.get(ident, ())
                 rec = copy.deepcopy(matches[0]) if len(matches) == 1 else {"id": ident}
                 if area == "dns_servers" and not matches:
                     # 检测到手工上游不代表切换预设时可以自动清理它。
