@@ -22,7 +22,8 @@ bootstrap_contract() {
     t_assert 'DNS final、拨号解析器与全局策略是原生独立项' jq -e '.dns.final=="doh" and .route.default_domain_resolver=="doh" and .dns.strategy=="ipv4_only" and .dns.servers[1].domain_resolver=="system"' "$SBD_CONFIG"
     t_entry_save
     t_run 1 sbd_apply sbd_resolver_server replace doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"doh"}'
-    t_contains "$CASE_TMP/output" '循环'
+    t_contains "$CASE_TMP/output" 'circular server dependency: doh -> doh'
+    t_contains "$CASE_TMP/output" '核心语义检查失败'
     t_entry_unchanged
 }
 dns_rules_contract() {

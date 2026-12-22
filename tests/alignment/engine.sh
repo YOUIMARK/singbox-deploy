@@ -12,8 +12,8 @@ e_fixture() {
     cp "$SBD_TEST_BIN" "$CASE_TMP/candidate/engine/sing-box" || exit 1
     # 随包文件必须参与整组替换，不能只测可执行文件。
     printf 'new-runtime-library' > "$CASE_TMP/candidate/engine/libcronet.so" || exit 1
-    printf '1.14.4\n' > "$CASE_TMP/candidate/version" || exit 1
-    printf 'sing-box-1.14.4-linux-amd64.tar.gz\n' > "$CASE_TMP/candidate/asset" || exit 1
+    printf '1.14.10\n' > "$CASE_TMP/candidate/version" || exit 1
+    printf 'sing-box-1.14.10-linux-amd64.tar.gz\n' > "$CASE_TMP/candidate/asset" || exit 1
     printf '%s\n' "$backend" > "$CASE_TMP/backend" || exit 1
     printf 'stopped\n' > "$CASE_TMP/runtime" || exit 1
     printf 'disabled\n' > "$CASE_TMP/enabled" || exit 1
@@ -92,25 +92,25 @@ e_old() {
 }
 
 asset_contract() {
-    t_assert '默认 amd64 包' test "$(sbd_engine_asset 1.14.4 amd64 debian)" = sing-box-1.14.4-linux-amd64.tar.gz
-    t_assert 'Alpine musl 包' test "$(sbd_engine_asset v1.14.4 arm64 alpine)" = sing-box-1.14.4-linux-arm64-musl.tar.gz
-    t_run 1 sbd_engine_asset 1.14.4 386 alpine
-    t_run 1 sbd_engine_asset 1.14.4-beta.1 amd64 debian
+    t_assert '默认 amd64 包' test "$(sbd_engine_asset 1.14.10 amd64 debian)" = sing-box-1.14.10-linux-amd64.tar.gz
+    t_assert 'Alpine musl 包' test "$(sbd_engine_asset v1.14.10 arm64 alpine)" = sing-box-1.14.10-linux-arm64-musl.tar.gz
+    t_run 1 sbd_engine_asset 1.14.10 386 alpine
+    t_run 1 sbd_engine_asset 1.14.10-beta.1 amd64 debian
     t_run 1 sbd_engine_asset 1.13.9 amd64 debian
-    t_assert '规范化完整三段版本' test "$(sbd_release_version 01.014.004)" = 1.14.4
+    t_assert '规范化完整三段版本' test "$(sbd_release_version 01.014.010)" = 1.14.10
 }
 unpack_contract() {
     e_fixture
-    mkdir -p "$CASE_TMP/package/sing-box-1.14.4-linux-amd64" || exit 1
-    cp -a "$CASE_TMP/candidate/engine/." "$CASE_TMP/package/sing-box-1.14.4-linux-amd64/" || exit 1
-    tar -czf "$CASE_TMP/archive.tar.gz" -C "$CASE_TMP/package" sing-box-1.14.4-linux-amd64 || exit 1
-    t_run 0 sbd_engine_unpack "$CASE_TMP/archive.tar.gz" "$CASE_TMP/unpacked/engine" 1.14.4 sing-box-1.14.4-linux-amd64.tar.gz
+    mkdir -p "$CASE_TMP/package/sing-box-1.14.10-linux-amd64" || exit 1
+    cp -a "$CASE_TMP/candidate/engine/." "$CASE_TMP/package/sing-box-1.14.10-linux-amd64/" || exit 1
+    tar -czf "$CASE_TMP/archive.tar.gz" -C "$CASE_TMP/package" sing-box-1.14.10-linux-amd64 || exit 1
+    t_run 0 sbd_engine_unpack "$CASE_TMP/archive.tar.gz" "$CASE_TMP/unpacked/engine" 1.14.10 sing-box-1.14.10-linux-amd64.tar.gz
     t_contains "$CASE_TMP/unpacked/engine/libcronet.so" new-runtime-library
     t_contains "$CASE_TMP/unpacked/engine/.sbd-files" sing-box
     t_contains "$CASE_TMP/unpacked/engine/.sbd-files" libcronet.so
     t_run 1 sbd_engine_unpack "$CASE_TMP/archive.tar.gz" "$CASE_TMP/wrong/engine" 1.14.3 sing-box-1.14.3-linux-amd64.tar.gz
     printf 'broken archive' > "$CASE_TMP/broken.tar.gz" || exit 1
-    t_run 1 sbd_engine_unpack "$CASE_TMP/broken.tar.gz" "$CASE_TMP/broken/engine" 1.14.4 x.tar.gz
+    t_run 1 sbd_engine_unpack "$CASE_TMP/broken.tar.gz" "$CASE_TMP/broken/engine" 1.14.10 x.tar.gz
 }
 fetch_contract() {
     e_fixture
@@ -119,15 +119,25 @@ fetch_contract() {
     sbd_download() {
         printf '%s\n' "$1" >> "$CASE_TMP/downloads"
         if [[ "$1" = *api.github.com* ]]; then
-            printf '{"tag_name":"v1.14.4","draft":false,"prerelease":false,"assets":[{"name":"sing-box-1.14.4-linux-arm64-musl.tar.gz","digest":"sha256:4bc37329ae8e38e8085fc102535e20204bc6fb3ff32b1f1b19b4a4828c048f9b"}]}' > "$2"
+            cp "$CASE_TMP/metadata.json" "$2"
         else printf 'transport-boundary' > "$2"; fi
     }
     sbd_engine_unpack() { printf '%s\n' "$3 $4" > "$CASE_TMP/unpack-args"; }
+    # 官方摘要必须拒绝模拟包，校验失败时不能进入解包阶段。
+    cp "$ROOT/tests/fixtures/release-1.14.10.json" "$CASE_TMP/metadata.json" || exit 1
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_contains "$CASE_TMP/output" '发行包 SHA-256 校验失败'
+    t_assert '摘要不符时未解包' test ! -e "$CASE_TMP/unpack-args"
+    # 成功路径只替换目标包的摘要，匹配下载桩返回的 transport-boundary。
+    jq '(.assets[] | select(.name=="sing-box-1.14.10-linux-arm64-musl.tar.gz").digest) =
+        "sha256:4bc37329ae8e38e8085fc102535e20204bc6fb3ff32b1f1b19b4a4828c048f9b"' \
+        "$ROOT/tests/fixtures/release-1.14.10.json" > "$CASE_TMP/metadata.json" || exit 1
+    : > "$CASE_TMP/downloads"
     t_run 0 sbd_engine_fetch latest "$CASE_TMP"
     t_contains "$CASE_TMP/downloads" /releases/latest
-    t_contains "$CASE_TMP/unpack-args" '1.14.4 sing-box-1.14.4-linux-arm64-musl.tar.gz'
-    t_run 0 sbd_engine_fetch 1.14.4 "$CASE_TMP"
-    t_contains "$CASE_TMP/downloads" /releases/tags/v1.14.4
+    t_contains "$CASE_TMP/unpack-args" '1.14.10 sing-box-1.14.10-linux-arm64-musl.tar.gz'
+    t_run 0 sbd_engine_fetch 1.14.10 "$CASE_TMP"
+    t_contains "$CASE_TMP/downloads" /releases/tags/v1.14.10
 }
 fresh_install() {
     e_fixture systemd no
@@ -135,7 +145,7 @@ fresh_install() {
     t_assert '首次安装默认自启' test "$(cat "$CASE_TMP/enabled")" = enabled
     t_assert '首次安装不意外启动' test "$(cat "$CASE_TMP/runtime")" = stopped
     t_contains "$CASE_TMP/etc/service" 'Environment="GOMEMLIMIT='
-    t_assert 'state 记录实际包' jq -e '.core_version=="1.14.4" and .core_asset=="sing-box-1.14.4-linux-amd64.tar.gz" and .service_backend=="systemd" and .revision==1' "$SBD_STATE"
+    t_assert 'state 记录实际包' jq -e '.core_version=="1.14.10" and .core_asset=="sing-box-1.14.10-linux-amd64.tar.gz" and .service_backend=="systemd" and .revision==1' "$SBD_STATE"
     t_run 0 sbd_check_config
     t_contains "$SBD_BIN_DIR/libcronet.so" new-runtime-library
     t_assert '基线无业务节点' jq -e '(.inbounds // [])==[]' "$SBD_CONFIG"

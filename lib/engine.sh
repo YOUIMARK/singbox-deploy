@@ -610,7 +610,7 @@ sbd_engine_menu() {
             1) sbd_engine_install latest ;;
             2)
                 while true; do
-                    sbd_read_required '稳定版本（如 1.14.4）' || return 0
+                    sbd_read_required '稳定版本（如 1.14.10）' || return 0
                     if version=$(sbd_release_version "$SBD_REPLY"); then break; fi
                 done
                 sbd_engine_install "$version"

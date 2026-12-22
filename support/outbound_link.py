@@ -519,7 +519,7 @@ def parse_hysteria2(link):
     )
     if params.get("pinsha256"):
         fail(
-            "链接包含 pinSHA256（整证书 SHA-256）；sing-box 1.14.4 "
+            "链接包含 pinSHA256（整证书 SHA-256）；sing-box 1.14.10 "
             "只支持公钥 pin，不能无损导入"
         )
     if "ech" in params:
@@ -617,7 +617,7 @@ def parse_anytls(link):
     )
     if params.get("pcs"):
         fail(
-            "链接包含 pcs（整证书 SHA-256）；sing-box 1.14.4 "
+            "链接包含 pcs（整证书 SHA-256）；sing-box 1.14.10 "
             "只支持公钥 pin，不能无损导入"
         )
     security = params.get("security", "tls").strip().lower()
@@ -1129,7 +1129,7 @@ def parse_ss(link):
     method, password = method_password.split(":", 1)
     method = method.strip().lower()
     if method not in SS_METHODS:
-        fail("Shadowsocks 加密方法不在 sing-box 1.14.4 支持范围内: %s" % method)
+        fail("Shadowsocks 加密方法不在 sing-box 1.14.10 支持范围内: %s" % method)
     password = ss_password_value(method, password)
 
     endpoint_text = endpoint_text.strip()

@@ -1,0 +1,23 @@
+{
+  "tag_name": "v1.14.10",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "sing-box-1.14.10-linux-amd64-musl.tar.gz",
+      "digest": "sha256:24a403542634e41096e485a3ecf771a536a809450d31fe1794d41eba38ea4182"
+    },
+    {
+      "name": "sing-box-1.14.10-linux-amd64.tar.gz",
+      "digest": "sha256:735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef"
+    },
+    {
+      "name": "sing-box-1.14.10-linux-arm64-musl.tar.gz",
+      "digest": "sha256:a7d6e6d3a77e572735994a3dda96a48f60b454463d2b03a6fa65bf783e3726a1"
+    },
+    {
+      "name": "sing-box-1.14.10-linux-arm64.tar.gz",
+      "digest": "sha256:93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578"
+    }
+  ]
+}

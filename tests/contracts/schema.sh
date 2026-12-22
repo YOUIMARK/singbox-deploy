@@ -49,12 +49,13 @@ semantic_failure() {
     t_run 1 sbd_prepare_config "$CASE_TMP/stage"
     t_contains "$CASE_TMP/output" '核心语义检查失败'
 }
-check_boundary() {
+missing_final_outbound() {
     t_fresh
     mkdir "$CASE_TMP/stage" || exit 1
     cp "$ROOT/tests/fixtures/invalid-reference.json" "$CASE_TMP/stage/config.json" || exit 1
-    # 1.14.4 的 check 不在这里验证 route.final 的存活引用，不能伪造其覆盖范围。
-    t_run 0 sbd_prepare_config "$CASE_TMP/stage"
+    t_run 1 sbd_prepare_config "$CASE_TMP/stage"
+    t_contains "$CASE_TMP/output" 'default outbound not found: missing-outbound'
+    t_contains "$CASE_TMP/output" '核心语义检查失败'
     t_assert '坏引用未被手工改写' jq -e '.route.final=="missing-outbound"' "$CASE_TMP/stage/config.json"
 }
 
@@ -96,7 +97,7 @@ version_gate() {
     SBD_BINARY="$CASE_TMP/old-core"
     t_run 1 sbd_version
     t_contains "$CASE_TMP/output" '至少为 1.14.0'
-    printf '#!/usr/bin/env bash\nprintf "1.14.4\\n"\n' > "$CASE_TMP/old-core" || exit 1
+    printf '#!/usr/bin/env bash\nprintf "1.14.10\\n"\n' > "$CASE_TMP/old-core" || exit 1
     t_run 1 sbd_version
     t_contains "$CASE_TMP/output" '无法识别'
     SBD_BINARY="$CASE_TMP/missing"
@@ -107,7 +108,7 @@ t_case '格式化后仍保留证书路径事实' certificate_paths_only
 t_case '真实 Schema 拒绝非法枚举值' wrong_type
 t_case 'Python 不从当前目录导入模块' python_cwd_isolation
 t_case '真实 check 拒绝非法 SS2022 密钥' semantic_failure
-t_case '如实记录 check 对路由引用的边界' check_boundary
+t_case '真实 check 拒绝 route.final 引用不存在的出站' missing_final_outbound
 t_case '已有 HTTP 规则集和 ACME-DNS 配置被拒绝' cleartext_persisted_urls
 t_case 'Schema 元校验缓存不吞掉非法 Schema' schema_cache_failure
 t_case '旧核心与缺核心明确拒绝' version_gate

@@ -18,7 +18,7 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 python3 -c 'from jsonschema import Draft202012Validator' >/dev/null 2>&1 || { printf '失败: 缺少 Draft202012Validator\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
 core_version=$("$SBD_TEST_BIN" version) || { printf '失败: 无法执行测试核心\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
-[[ "${core_version%%$'\n'*}" = 'sing-box version 1.14.4' ]] || { printf '失败: 本阶段验收核心须为 1.14.4\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
+[[ "${core_version%%$'\n'*}" = 'sing-box version 1.14.10' ]] || { printf '失败: 本阶段验收核心须为 1.14.10\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
 printf '测试核心: %s\n' "${core_version%%$'\n'*}"
 for file in "$ROOT"/install.sh "$ROOT"/singbox-deploy.sh "$ROOT"/lib/*.sh "$ROOT"/tests/*.sh "$ROOT"/tests/*/*.sh; do
     bash -n "$file" || { printf '失败: Bash 语法 %s\nSUMMARY pass=0 fail=1\n' "$file" >&2; exit 1; }
