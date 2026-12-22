@@ -238,21 +238,6 @@ sbd_export_metadata_check() {
     ' "$1" >/dev/null 2>&1 || { _error '节点元数据缺失、重复或无效，保留旧输出'; return 1; }
 }
 
-# 证书节点重建分享前刷新指纹，避免同路径轮换后继续发布旧 pin。
-sbd_export_certificate_pin_refresh() {
-    local stage="$1" id="$2" node cert cert_id sha current content
-    node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json") || return 1
-    jq -e '.tls_source.kind=="certificate" and (.tls_source.trust | IN("pin","certificate","cert_pin"))' <<< "$node" >/dev/null || return 0
-    cert_id=$(jq -r '.tls_source.id // .certificate_id // empty' <<< "$node") || return 1
-    cert=$(jq -r --arg id "$cert_id" '[.tls.certificates[]?|select(.id==$id)|.certificate_path][0] // empty' "$stage/registry.json") || return 1
-    [[ -n "$cert" ]] || { _error '证书路径登记缺失，无法重建分享指纹'; return 1; }
-    sha=$(sbd_entry_cert_sha "$cert") || { _error '证书文件不可读，无法重建分享指纹'; return 1; }
-    current=$(jq -r '.share.certificate_sha256 // empty' <<< "$node") || return 1
-    [[ "$current" != "$sha" ]] || return 0
-    content=$(jq --arg id "$id" --arg sha "$sha" '(.nodes[]|select(.id==$id)).share.certificate_sha256=$sha' "$stage/registry.json") || return 1
-    sbd_record_write "$stage/registry.json" "$content"
-}
-
 # 从当前 config.json 同步指定节点（未指定则全部），只重写对应导出。
 sbd_export_rebuild() {
     local stage="$1" target="${2:-}" next="$1/exports-next" work="$1/export-work"
@@ -276,7 +261,6 @@ sbd_export_rebuild() {
         [[ -n "$id" ]] || continue
         if [[ -z "$target" || "$target" = "$id" ]]; then
             sbd_entry_sync "$stage" "$id" || return 1
-            sbd_export_certificate_pin_refresh "$stage" "$id" || return 1
             jq --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json" > "$work/node.json" || { _error '读取节点资料失败'; return 1; }
             name=$(jq -er '.name' "$work/node.json") || return 1
             outbound=$(jq '.client + {tag:.id}' "$work/node.json") || return 1

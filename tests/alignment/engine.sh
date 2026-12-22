@@ -273,13 +273,24 @@ upgrade_arrays() {
     t_assert '无效输入原样保留' cmp -s "$SBD_CONFIG" "$CASE_TMP/invalid"
     cp "$CASE_TMP/old-config" "$SBD_CONFIG" || exit 1
     SBD_TEST_BIN="$SBD_TEST_FROM_BIN" e_old
+    # 模拟新核心与迁移后的配置已落地、state 尚未发布时进程退出。
+    mv() { if [[ "${!#}" = "$SBD_STATE" ]]; then kill -KILL "$BASHPID"; fi; command mv "$@"; }
+    t_run 137 sbd_engine_commit "$CASE_TMP/candidate"
+    unset -f mv
+    t_assert '中断发生在数组配置落地之后' jq -e '.outbounds[1].server_ports==["20000:20100"]' "$SBD_CONFIG"
+    t_run 0 sbd_recover
+    SBD_TEST_BIN="$SBD_TEST_FROM_BIN" e_old
+    t_run 1 sbd_core_supports certificate_sha256
+    t_run 0 sbd_check_config
     t_run 0 sbd_engine_commit "$CASE_TMP/candidate"
+    t_run 0 sbd_core_supports certificate_sha256
     t_run 0 sbd_check_config
     t_assert '新核心仅转换单值，保留多值顺序' jq -e '
         .endpoints[0].peers[0].allowed_ips==["0.0.0.0/0"] and .outbounds[1].server_ports==["20000:20100"] and
         .outbounds[1].tls.cipher_suites==["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"] and
         .outbounds[1].tls.curve_preferences==["X25519","P256"]' "$SBD_CONFIG"
     t_run 0 sbd_history_restore
+    t_run 1 sbd_core_supports certificate_sha256
     t_assert '恢复旧核心' cmp -s "$SBD_BINARY" "$SBD_TEST_FROM_BIN"
     t_assert '恢复旧配置' cmp -s "$SBD_CONFIG" "$CASE_TMP/old-config"
     t_assert '恢复旧 Schema' cmp -s "$SBD_SCHEMA" "$CASE_TMP/old-schema"

@@ -8,7 +8,8 @@ pin_contract() {
     t_seed
     printf -v pin '%064d' 0
     t_run 1 sbd_outbound_parse_batch 'anytls://pass@example.com?pcs=invalid'
-    t_run 1 sbd_outbound_parse_batch "anytls://pass@example.com?security=reality&sni=example.com&pcs=$pin"
+    t_run 1 sbd_outbound_parse_batch "anytls://pass@example.com?security=reality&sni=example.com&pbk=ys6cWdAtS7dUtjHnUoJCBJ130tl_Z0v0q2thrXW9k14&pcs=$pin"
+    t_contains "$CASE_TMP/output" 'Reality 不能同时使用整证书指纹'
     for profile in anytls hysteria2; do
         spec=$(jq '.tls_source.trust="cert_pin"' "$ROOT/tests/fixtures/entry-$profile.json") || exit 1
         if [[ "$SBD_TEST_VERSION" = 1.14.* ]]; then
@@ -31,6 +32,14 @@ pin_contract() {
             (has("insecure")|not) and (has("certificate_public_key_sha256")|not)' <<< "$SBD_OUTBOUND_BATCH"
         t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.[0].outbound+{tag:"import-"+.[0].protocol}' <<< "$SBD_OUTBOUND_BATCH")"
     done
+    if [[ "$SBD_TEST_VERSION" = 1.15.* ]]; then
+        t_entry_save
+        # 经 sbd_apply 间接调用，模拟证书摘要读取失败。
+        # shellcheck disable=SC2329
+        sbd_entry_cert_sha() { return 1; }
+        t_run 1 sbd_apply sbd_export_rebuild
+        t_entry_unchanged
+    fi
 }
 
 route_only_contract() {
@@ -51,6 +60,10 @@ route_only_contract() {
         (.[2]|has("route_only")|not) and .[3].route_only and .[3].strategy=="ipv4_only"' "$SBD_CONFIG"
     t_run 0 sbd_apply sbd_resolver_change route-only false
     t_assert '关闭时移除字段' jq -e '.route.rules[3] | has("route_only")|not' "$SBD_CONFIG"
+    t_run 0 sbd_apply sbd_route_defaults
+    t_assert '关闭后补齐默认规则不重复全局解析或丢失策略' jq -e '
+        [.route.rules[]|select(.action=="resolve" and .domain_suffix==null)] ==
+        [{action:"resolve",strategy:"ipv4_only"}]' "$SBD_CONFIG"
     t_patch_config '.route.rules |= .[:2]'
     t_run 0 sbd_apply sbd_resolver_change route-only true
     t_assert '新增解析位于嗅探和 DNS 劫持之后' jq -e '.route.rules[2].route_only' "$SBD_CONFIG"
@@ -81,6 +94,33 @@ pin_handshake() {
     t_run 0 python3 -I "$ROOT/tests/support/pin_handshake.py" "$SBD_TEST_BIN"
 }
 
+resolve_defaults_contract() {
+    local id
+    t_policy_seed
+    t_run 0 sbd_apply sbd_policy_rule route_rules add '' '{"action":"resolve","strategy":"ipv4_only"}'
+    id=$(t_policy_id route_rules) || exit 1
+    t_run 0 sbd_apply sbd_route_defaults
+    t_assert '自定义全局解析只保留一条且登记跟随新位置' jq -e --arg id "$id" --slurpfile config "$SBD_CONFIG" '
+        ($config[0].route.rules | map(select(.action=="resolve"))) == [{action:"resolve",strategy:"ipv4_only"}] and
+        any(.policy.route_rules[]; .id==$id and .expected.strategy=="ipv4_only" and .expected==$config[0].route.rules[.index])' "$SBD_REGISTRY"
+}
+
+capability_contract() {
+    local feature expected=1
+    t_seed
+    [[ "$SBD_TEST_VERSION" != 1.15.* ]] || expected=0
+    # 缓存损坏不应改变当前核心提供的能力，反之旧缓存也不能替代缺失的核心。
+    printf 'invalid' > "$SBD_SCHEMA" || exit 1
+    for feature in certificate_sha256 route_only on_demand; do
+        t_run "$expected" sbd_core_supports "$feature"
+    done
+    cp "$CASE_TMP/old-schema" "$SBD_SCHEMA" || exit 1
+    SBD_BINARY="$CASE_TMP/missing" t_run 1 sbd_core_supports certificate_sha256
+    t_run 1 sbd_core_supports unknown
+}
+
+t_case '能力探测以当前核心为准，拒绝缺失核心与未知能力' capability_contract
+t_case '补齐默认规则时保留自定义全局解析及登记' resolve_defaults_contract
 if [[ "$SBD_TEST_VERSION" = 1.15.* ]]; then
     t_case '本地 TLS 握手接受匹配证书、拒绝错误指纹' pin_handshake
 fi

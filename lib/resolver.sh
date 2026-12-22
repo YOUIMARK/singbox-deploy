@@ -72,23 +72,25 @@ sbd_resolver_summary() {
     address=$(jq -er .address <<< "$report") && strategy=$(jq -er .strategy <<< "$report") || return 1
     printf '  '; sbd_ui_status_field "当前 DNS: $address"; printf '\n'
     printf '  '; sbd_ui_status_field "解析策略: $strategy"; printf '\n'
-    if sbd_core_supports route_only; then
+    if [[ ${1:-false} = true ]]; then
         printf '  '; sbd_ui_status_field "代理目标: $(jq -r .resolve_mode <<< "$report")"; printf '\n'
     fi
 }
 
 sbd_resolver_menu() {
-    local choice page address value rc config label mode same
+    local choice page address value rc config label mode same route_only
     local -a options
     while true; do
         mode=normal
         sbd_ui_begin 'DNS 设置'
-        sbd_resolver_summary || _error 'DNS 摘要读取失败，请检查完整配置'
+        route_only=false
+        sbd_core_supports route_only && route_only=true
+        sbd_resolver_summary "$route_only" || _error 'DNS 摘要读取失败，请检查完整配置'
         printf '\n'
         options=('[1] 系统 DNS（local）' '[2] 阿里 DoH（223.5.5.5）' '[3] 腾讯 DNSPod DoH（1.12.12.12）'
             '[4] Cloudflare DoH（1.1.1.1）' '[5] Google DoH（8.8.8.8）' '[6] 自定义 DNS'
             '[7] 修改解析策略' '[8] 查看完整配置')
-        sbd_core_supports route_only && options+=('[9] 代理目标解析方式')
+        [[ $route_only = true ]] && options+=('[9] 代理目标解析方式')
         sbd_ui_options "${options[@]}" '[0] 返回'
         sbd_config_hint
         page="$SBD_UI_PAGE"

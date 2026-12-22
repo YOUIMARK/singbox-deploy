@@ -1598,7 +1598,12 @@ sbd_entry_sync_apply() {
                 source=$(jq -n --arg id "$cid" --arg trust "$trust" '{kind:"certificate",id:$id,trust:$trust}') || return 1
                 content=$(sbd_tls_client "$stage" "$cid" "$trust") || return 1
                 client=$(jq --argjson tls "$content" '.tls=$tls' <<< "$client") || return 1
-                if [[ "$trust" != system ]]; then share=$(jq -n --arg sha "$(sbd_entry_cert_sha "$cert")" '{certificate_sha256:$sha}') || return 1; fi
+                # 重建时统一刷新分享指纹，不能让 jq 的成功掩盖证书读取失败。
+                if [[ "$trust" != system ]]; then
+                    local sha
+                    sha=$(sbd_entry_cert_sha "$cert") || return 1
+                    share=$(jq -n --arg sha "$sha" '{certificate_sha256:$sha}') || return 1
+                fi
             fi
             if [[ "$profile" = hysteria2 ]]; then
                 content=$(jq -c '.client_options // {}' "$stage/sync-facts.json") || return 1

@@ -303,12 +303,17 @@ def prepend_defaults(config, registry, defaults):
     """补齐默认规则并重算托管规则位置；与默认规则完全相同的旧登记不再保留。"""
     align(config, registry)
     values, owned = array(config, "route_rules"), records(registry, "route_rules")
-    # 补齐默认规则时保留用户选定的解析方式，避免再插入一条普通 resolve。
-    pinned = [rule for rule in values if is_global_resolve(rule) and rule.get("route_only")]
-    if pinned and {"action": "resolve"} in defaults:
-        if sum(is_global_resolve(rule) for rule in values) != 1:
+    # 关闭 route_only 后仍可能保留 strategy、server 等全局解析参数。
+    default_resolve = {"action": "resolve"}
+    custom_resolve = None
+    if default_resolve in defaults:
+        resolves = [i for i, rule in enumerate(values) if is_global_resolve(rule)]
+        custom = [i for i in resolves if values[i] != default_resolve]
+        if custom and len(resolves) > 1:
             raise ValueError("存在多条全局 resolve，请先检查路由规则")
-        defaults = [pinned[0] if rule == {"action": "resolve"} else rule for rule in defaults]
+        if custom:
+            custom_resolve = custom[0]
+            defaults = [values[custom_resolve] if rule == default_resolve else rule for rule in defaults]
     tunnel_groups = {
         f"reality-tunnel.{node['id']}"
         for node in registry.get("nodes", [])
@@ -345,6 +350,9 @@ def prepend_defaults(config, registry, defaults):
         + [rule for _, rule in kept]
     )
     indexes = {}
+    if custom_resolve is not None:
+        # 带参数的解析规则仍归原登记管理，位置可能因 Tunnel 插入而变化。
+        indexes[custom_resolve] = config["route"]["rules"].index(values[custom_resolve])
     cursor = position
     for old_index, _ in tunnel:
         indexes[old_index] = cursor
