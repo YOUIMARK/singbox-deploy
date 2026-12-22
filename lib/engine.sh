@@ -371,7 +371,7 @@ sbd_engine_prepare_candidate() {
         paused=true
         sbd_info '低内存主机：候选核心校验期间暂停服务'
     fi
-    SBD_BINARY="$binary" sbd_prepare_config "$stage" || rc=$?
+    SBD_BINARY="$binary" sbd_prepare_config "$stage" engine || rc=$?
     if [[ "$paused" = true ]] && ! sbd_service_restore running; then
         _error '候选核心校验后旧服务未能恢复运行'
         return 1

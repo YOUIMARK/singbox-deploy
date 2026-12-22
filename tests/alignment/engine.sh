@@ -12,8 +12,7 @@ e_fixture() {
     cp "$SBD_TEST_BIN" "$CASE_TMP/candidate/engine/sing-box" || exit 1
     # 随包文件必须参与整组替换，不能只测可执行文件。
     printf 'new-runtime-library' > "$CASE_TMP/candidate/engine/libcronet.so" || exit 1
-    printf '1.14.10\n' > "$CASE_TMP/candidate/version" || exit 1
-    printf 'sing-box-1.14.10-linux-amd64.tar.gz\n' > "$CASE_TMP/candidate/asset" || exit 1
+    t_candidate_metadata
     printf '%s\n' "$backend" > "$CASE_TMP/backend" || exit 1
     printf 'stopped\n' > "$CASE_TMP/runtime" || exit 1
     printf 'disabled\n' > "$CASE_TMP/enabled" || exit 1
@@ -101,10 +100,11 @@ asset_contract() {
 }
 unpack_contract() {
     e_fixture
-    mkdir -p "$CASE_TMP/package/sing-box-1.14.10-linux-amd64" || exit 1
-    cp -a "$CASE_TMP/candidate/engine/." "$CASE_TMP/package/sing-box-1.14.10-linux-amd64/" || exit 1
-    tar -czf "$CASE_TMP/archive.tar.gz" -C "$CASE_TMP/package" sing-box-1.14.10-linux-amd64 || exit 1
-    t_run 0 sbd_engine_unpack "$CASE_TMP/archive.tar.gz" "$CASE_TMP/unpacked/engine" 1.14.10 sing-box-1.14.10-linux-amd64.tar.gz
+    local package="sing-box-$SBD_TEST_VERSION-linux-amd64"
+    mkdir -p "$CASE_TMP/package/$package" || exit 1
+    cp -a "$CASE_TMP/candidate/engine/." "$CASE_TMP/package/$package/" || exit 1
+    tar -czf "$CASE_TMP/archive.tar.gz" -C "$CASE_TMP/package" "$package" || exit 1
+    t_run 0 sbd_engine_unpack "$CASE_TMP/archive.tar.gz" "$CASE_TMP/unpacked/engine" "$SBD_TEST_VERSION" "$package.tar.gz"
     t_contains "$CASE_TMP/unpacked/engine/libcronet.so" new-runtime-library
     t_contains "$CASE_TMP/unpacked/engine/.sbd-files" sing-box
     t_contains "$CASE_TMP/unpacked/engine/.sbd-files" libcronet.so
@@ -145,7 +145,8 @@ fresh_install() {
     t_assert '首次安装默认自启' test "$(cat "$CASE_TMP/enabled")" = enabled
     t_assert '首次安装不意外启动' test "$(cat "$CASE_TMP/runtime")" = stopped
     t_contains "$CASE_TMP/etc/service" 'Environment="GOMEMLIMIT='
-    t_assert 'state 记录实际包' jq -e '.core_version=="1.14.10" and .core_asset=="sing-box-1.14.10-linux-amd64.tar.gz" and .service_backend=="systemd" and .revision==1' "$SBD_STATE"
+    # shellcheck disable=SC2016
+    t_assert 'state 记录实际包' jq -e --arg v "$SBD_TEST_VERSION" '.core_version==$v and .core_asset==("sing-box-"+$v+"-linux-amd64.tar.gz") and .service_backend=="systemd" and .revision==1' "$SBD_STATE"
     t_run 0 sbd_check_config
     t_contains "$SBD_BIN_DIR/libcronet.so" new-runtime-library
     t_assert '基线无业务节点' jq -e '(.inbounds // [])==[]' "$SBD_CONFIG"
@@ -242,6 +243,51 @@ logrotate_ready_contract() {
     t_absent "$CASE_TMP/actions" 'syslog start'
     t_absent "$CASE_TMP/actions" 'crond start'
 }
+upgrade_arrays() {
+    e_fixture systemd no
+    cp "$SBD_TEST_FROM_BIN" "$SBD_BINARY" || exit 1
+    printf 'old-runtime-library' > "$SBD_BIN_DIR/libcronet.so" || exit 1
+    sbd_service_render systemd "$CASE_TMP/etc/service" || exit 1
+    jq --slurpfile wg "$ROOT/tests/fixtures/endpoint-wireguard.json" '
+        .endpoints=[($wg[0] | .peers[0].allowed_ips=["0.0.0.0/0"])] |
+        .outbounds += [{type:"hysteria2", tag:"hy2", server:"192.0.2.2", server_port:443,
+            password:"fixture", server_ports:["20000:20100"], tls:{enabled:true,
+            cipher_suites:["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],curve_preferences:["X25519","P256"]}}]' \
+        "$ROOT/tests/fixtures/valid.json" > "$SBD_CONFIG" || exit 1
+    t_prepare_live
+    t_assert '旧核心确实生成单值' jq -e '
+        .endpoints[0].peers[0].allowed_ips=="0.0.0.0/0" and .outbounds[1].server_ports=="20000:20100" and
+        .outbounds[1].tls.cipher_suites=="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"' "$SBD_CONFIG"
+    cp "$SBD_CONFIG" "$CASE_TMP/old-config" || exit 1
+    cp "$SBD_SCHEMA" "$CASE_TMP/old-schema" || exit 1
+    cp "$CASE_TMP/etc/service" "$CASE_TMP/old-service" || exit 1
+    # 非核心切换路径不能静默修复旧输入。
+    mkdir "$CASE_TMP/strict" || exit 1
+    cp "$SBD_CONFIG" "$CASE_TMP/strict/config.json" || exit 1
+    SBD_BINARY="$SBD_TEST_BIN" t_run 1 sbd_prepare_config "$CASE_TMP/strict"
+    t_contains "$CASE_TMP/output" '官方 JSON Schema 校验未通过'
+    t_patch_config '.outbounds[1].server_ports=123'
+    cp "$SBD_CONFIG" "$CASE_TMP/invalid" || exit 1
+    t_run 1 sbd_engine_commit "$CASE_TMP/candidate"
+    t_contains "$CASE_TMP/output" '官方 JSON Schema 校验未通过'
+    t_assert '无效输入原样保留' cmp -s "$SBD_CONFIG" "$CASE_TMP/invalid"
+    cp "$CASE_TMP/old-config" "$SBD_CONFIG" || exit 1
+    SBD_TEST_BIN="$SBD_TEST_FROM_BIN" e_old
+    t_run 0 sbd_engine_commit "$CASE_TMP/candidate"
+    t_run 0 sbd_check_config
+    t_assert '新核心仅转换单值，保留多值顺序' jq -e '
+        .endpoints[0].peers[0].allowed_ips==["0.0.0.0/0"] and .outbounds[1].server_ports==["20000:20100"] and
+        .outbounds[1].tls.cipher_suites==["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"] and
+        .outbounds[1].tls.curve_preferences==["X25519","P256"]' "$SBD_CONFIG"
+    t_run 0 sbd_history_restore
+    t_assert '恢复旧核心' cmp -s "$SBD_BINARY" "$SBD_TEST_FROM_BIN"
+    t_assert '恢复旧配置' cmp -s "$SBD_CONFIG" "$CASE_TMP/old-config"
+    t_assert '恢复旧 Schema' cmp -s "$SBD_SCHEMA" "$CASE_TMP/old-schema"
+    t_run 0 sbd_check_config
+}
+if [[ -n "${SBD_TEST_FROM_BIN:-}" ]]; then
+    t_case '1.14 单值升级至 1.15 数组、拒绝非法类型并恢复旧核心' upgrade_arrays
+fi
 t_case '稳定版与 amd64/arm64 默认-musl 映射' asset_contract
 t_case '完整发行包解压与版本实测' unpack_contract
 t_case 'latest 与指定稳定版下载实际参数' fetch_contract

@@ -3,6 +3,15 @@ set -u
 umask 077
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
 FAIL=0 PASS=0 SKIPPED=0
+unset SBD_TEST_FROM_BIN
+# 指定第二个真实核心时，先执行默认基线，再执行 1.15 全套及跨版本事务。
+if [[ -n "${SBD_TEST_BIN_115:-}" ]]; then
+    target=$SBD_TEST_BIN_115
+    unset SBD_TEST_BIN_115
+    export SBD_TEST_FULL=1
+    bash "$ROOT/tests/run-tests.sh" || exit 1
+    export SBD_TEST_FROM_BIN="$SBD_TEST_BIN" SBD_TEST_BIN="$target"
+fi
 if [[ -z "${SBD_TEST_BIN:-}" || ! -x "$SBD_TEST_BIN" ]]; then
     printf '失败: 请显式设置可执行的 SBD_TEST_BIN；不自动下载或跳过\nSUMMARY pass=0 fail=1\n' >&2
     exit 1
@@ -18,7 +27,13 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 python3 -c 'from jsonschema import Draft202012Validator' >/dev/null 2>&1 || { printf '失败: 缺少 Draft202012Validator\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
 core_version=$("$SBD_TEST_BIN" version) || { printf '失败: 无法执行测试核心\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
-[[ "${core_version%%$'\n'*}" = 'sing-box version 1.14.10' ]] || { printf '失败: 本阶段验收核心须为 1.14.10\nSUMMARY pass=0 fail=1\n' >&2; exit 1; }
+SBD_TEST_VERSION=1.14.10
+if [[ -n "${SBD_TEST_FROM_BIN:-}" ]]; then
+    SBD_TEST_FROM_BIN=$(readlink -f -- "$SBD_TEST_FROM_BIN") || exit 1
+    SBD_TEST_VERSION=1.15.0-beta.4
+fi
+export SBD_TEST_VERSION
+[[ "${core_version%%$'\n'*}" = "sing-box version $SBD_TEST_VERSION" ]] || { printf '失败: 本阶段验收核心须为 %s\nSUMMARY pass=0 fail=1\n' "$SBD_TEST_VERSION" >&2; exit 1; }
 printf '测试核心: %s\n' "${core_version%%$'\n'*}"
 for file in "$ROOT"/install.sh "$ROOT"/singbox-deploy.sh "$ROOT"/lib/*.sh "$ROOT"/tests/*.sh "$ROOT"/tests/*/*.sh; do
     bash -n "$file" || { printf '失败: Bash 语法 %s\nSUMMARY pass=0 fail=1\n' "$file" >&2; exit 1; }

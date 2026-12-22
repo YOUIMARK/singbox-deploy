@@ -10,6 +10,24 @@ while IFS= read -r rel; do
     if [[ "$rel" = lib/*.sh ]]; then . "$ROOT/$rel" || exit 1; fi
 done < "$ROOT/manifest.txt"
 
+SBD_TEST_VERSION=${SBD_TEST_VERSION:-1.14.10}
+if [[ "$SBD_TEST_VERSION" = 1.15.0-beta.4 ]]; then
+    # 只在测试子进程内认可指定预发布核心，发行包选择仍走生产稳定版门槛。
+    sbd_binary_version() {
+        local actual
+        if [[ -x "$1" ]] && actual=$("$1" version) && [[ "${actual%%$'\n'*}" = "sing-box version $SBD_TEST_VERSION" ]]; then
+            printf '%s\n' "$SBD_TEST_VERSION"
+        else
+            ( . "$ROOT/lib/schema.sh" && sbd_binary_version "$1" )
+        fi
+    }
+fi
+
+t_candidate_metadata() {
+    printf '%s\n' "$SBD_TEST_VERSION" > "$CASE_TMP/candidate/version" || exit 1
+    printf 'sing-box-%s-linux-amd64.tar.gz\n' "$SBD_TEST_VERSION" > "$CASE_TMP/candidate/asset" || exit 1
+}
+
 t_assert() {
     local label="$1"; shift
     if "$@"; then return 0; fi

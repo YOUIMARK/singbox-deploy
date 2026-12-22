@@ -26,7 +26,7 @@ sbd_binary_version() {
 sbd_version() { sbd_binary_version "$SBD_BINARY"; }
 
 sbd_validate_schema() {
-    python3 -I "$SBD_APP/support/validate_schema.py" "$1" "$2" || { _error '官方 JSON Schema 校验未通过'; return 1; }
+    python3 -I "$SBD_APP/support/validate_schema.py" "$@" || { _error '官方 JSON Schema 校验未通过'; return 1; }
 }
 
 sbd_config_stage_current() {
@@ -63,12 +63,17 @@ sbd_config_url_contract() {
 # 流水线：核心生成 Schema → Draft 2020-12 校验 → format → check；全部通过后才替换暂存配置。
 sbd_prepare_config() {
     local stage="$1" version
+    local -a options=()
     sbd_config_url_contract "$stage/config.json" || return 1
     version=$(sbd_version) || return 1
     "$SBD_BINARY" schema -o "$stage/schema.json" || { _error '核心生成 Schema 失败'; return 1; }
     [[ -s "$stage/schema.json" ]] || { _error '核心生成了空 Schema'; return 1; }
     jq '. + {"$schema":"./schema.json"}' "$stage/config.json" > "$stage/input.json" || { _error '候选配置构造失败'; return 1; }
-    sbd_validate_schema "$stage/schema.json" "$stage/input.json" || return 1
+    # 旧版会把单元素列表写成字符串。仅在切换核心时迁移暂存输入，普通编辑仍严格校验。
+    if [[ ${2:-} = engine && "$version" = 1.15.* ]]; then
+        options+=(--migrate-1.14-arrays)
+    fi
+    sbd_validate_schema "$stage/schema.json" "$stage/input.json" "${options[@]}" || return 1
     "$SBD_BINARY" format -c "$stage/input.json" -D "$SBD_ROOT" > "$stage/formatted.json" || { _error '核心格式化失败'; return 1; }
     [[ -s "$stage/formatted.json" ]] || { _error '核心格式化输出为空'; return 1; }
     "$SBD_BINARY" check -c "$stage/formatted.json" -D "$SBD_ROOT" || { _error '核心语义检查失败'; return 1; }

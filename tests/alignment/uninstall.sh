@@ -149,8 +149,7 @@ history_engine() {
     cp "$SBD_TEST_BIN" "$CASE_TMP/candidate/engine/sing-box" || exit 1
     printf 'old-library\n' > "$SBD_BIN_DIR/libcronet.so" || exit 1
     printf 'new-library\n' > "$CASE_TMP/candidate/engine/libcronet.so" || exit 1
-    printf '1.14.10\n' > "$CASE_TMP/candidate/version" || exit 1
-    printf 'sing-box-1.14.10-linux-amd64.tar.gz\n' > "$CASE_TMP/candidate/asset" || exit 1
+    t_candidate_metadata
     sbd_service_enabled() { printf 'disabled\n'; }
     t_run 0 sbd_engine_commit "$CASE_TMP/candidate"
     t_contains "$SBD_BIN_DIR/libcronet.so" new-library

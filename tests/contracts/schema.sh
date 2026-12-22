@@ -103,6 +103,12 @@ version_gate() {
     SBD_BINARY="$CASE_TMP/missing"
     t_run 1 sbd_version
 }
+array_paths() {
+    t_fresh
+    t_run 0 "$SBD_TEST_BIN" schema -o "$CASE_TMP/schema.json"
+    t_run 0 python3 -I "$ROOT/tests/properties/array_migration.py" "$CASE_TMP/schema.json" "$SBD_TEST_VERSION"
+}
+t_case '按目标 Schema 迁移单元素数组，限定路径且重复执行结果一致' array_paths
 t_case '目标核心生成、校验和 format/check' prepare_valid
 t_case '格式化后仍保留证书路径事实' certificate_paths_only
 t_case '真实 Schema 拒绝非法枚举值' wrong_type

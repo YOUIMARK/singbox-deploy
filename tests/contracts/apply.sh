@@ -8,7 +8,8 @@ commit_valid() {
     t_assert '配置生效' jq -e '.log.level=="debug"' "$SBD_CONFIG"
     t_assert 'Schema 与配置同目录' test -s "$SBD_SCHEMA"
     t_assert '部署根不再放配置' test ! -e "$SBD_LEGACY_CONFIG" -a ! -e "$SBD_LEGACY_SCHEMA"
-    t_assert 'state 最后提交' jq -e '.revision==1 and .core_version=="1.14.10"' "$SBD_STATE"
+    # shellcheck disable=SC2016
+    t_assert 'state 最后提交' jq -e --arg version "$SBD_TEST_VERSION" '.revision==1 and .core_version==$version' "$SBD_STATE"
     t_contains "$SBD_EXPORTS/node.txt" '新链接'
     t_assert '当前事务收尾' test ! -e "$SBD_WORK/active"
     t_assert '保留最近恢复版本' test -f "$SBD_WORK/previous/journal.json"

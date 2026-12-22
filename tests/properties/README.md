@@ -25,3 +25,17 @@ python3 -I tests/properties/policy_invariants.py
 ```
 
 两个脚本都由 `tests/contracts/properties.sh` 纳入轻量测试套件。
+
+## 核心版本与数组迁移
+
+`tests/contracts/schema.sh` 使用当前核心生成的 Schema 运行 `array_migration.py`，检查字段路径、类型保护和重复迁移。默认验收核心仍为 1.14.10。
+
+在仓库根目录执行以下命令可依次运行两个版本的完整套件。将路径换成已解压的官方核心路径。
+
+```bash
+SBD_TEST_BIN=/path/to/1.14.10/sing-box \
+SBD_TEST_BIN_115=/path/to/1.15.0-beta.4/sing-box \
+SBD_TEST_JOBS=4 bash tests/run-tests.sh
+```
+
+第二轮额外运行 `tests/alignment/engine.sh` 中的升级事务，使用 1.14.10 生成配置，检查非法输入拒绝、1.15 数组转换及旧版本恢复。预发布版本只在测试进程内放行。省略 `SBD_TEST_BIN_115` 时仅测试默认版本，设置 `SBD_TEST_FULL=1` 可包含重型套件。

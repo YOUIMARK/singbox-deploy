@@ -106,7 +106,8 @@ hy2_management() {
     t_contains "$CASE_TMP/output" '[9] HTTP/3 伪装 masquerade'
     t_contains "$CASE_TMP/output" '[10] BBR 调优档'
     t_assert '编辑菜单配置客户端跳跃端口' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client|(.server_ports==["20000:20100"] and (has("hop_interval")|not))' "$SBD_REGISTRY"
-    t_assert 'sing-box 原生客户端导出仅携带跳跃范围' jq -e '.outbounds[0]|(.server_ports=="20000:20100" and (has("hop_interval")|not))' "$SBD_EXPORTS/$id.json"
+    t_assert 'sing-box 原生客户端导出仅携带跳跃范围' jq -e '.outbounds[0] |
+        (.server_ports=="20000:20100" or .server_ports==["20000:20100"]) and (has("hop_interval")|not)' "$SBD_EXPORTS/$id.json"
     t_run 0 t_entry_uri hysteria2
     t_run 0 t_classic_uri
     t_run 2 sbd_entry_change_prompt edit <<< $'2\n6\n2\n100\n25\ny\n0\n'
