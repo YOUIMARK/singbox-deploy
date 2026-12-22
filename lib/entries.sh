@@ -353,7 +353,7 @@ sbd_entry_tls() {
         pin=$(sbd_tls_pin "$cert") || return 1
         content=$(jq --arg id "$id" --arg pin "$pin" '(.tls.certificates[]|select(.id==$id)|.public_key_sha256)=$pin' "$stage/registry.json") || return 1
         sbd_record_write "$stage/registry.json" "$content" || return 1
-        if [[ "$trust" = pin || "$trust" = certificate ]]; then
+        if [[ "$trust" = pin || "$trust" = certificate || "$trust" = cert_pin ]]; then
             sha=$(sbd_entry_cert_sha "$cert") || return 1
             content=$(jq -n --arg sha "$sha" '{certificate_sha256:$sha}') || return 1
         else content='{}'; fi
@@ -735,7 +735,7 @@ sbd_entry_change() {
                 (del(.enabled,.certificate,.key,.certificate_path,.key_path,.certificate_provider,.reality,.server_name) + $tls[0])' "$stage/config.json") || return 1
             sbd_record_write "$stage/config.json" "$content" || return 1
             content=$(jq --slurpfile tls "$stage/source-client.json" --slurpfile source "$stage/source-facts.json" --slurpfile share "$stage/source-share.json" '
-                .client.tls |= (del(.enabled,.server_name,.certificate,.certificate_path,.certificate_public_key_sha256,.reality,.utls,.insecure) + $tls[0]) |
+                .client.tls |= (del(.enabled,.server_name,.certificate,.certificate_path,.certificate_public_key_sha256,.certificate_sha256,.reality,.utls,.insecure) + $tls[0]) |
                 .tls_source=$source[0] | .share=$share[0] | del(.certificate_id) |
                 if $source[0].kind=="certificate" then .certificate_id=$source[0].id else . end' "$stage/entry-node.json") || return 1
             if [[ "$reality_mode" = tunnel ]]; then
@@ -952,12 +952,17 @@ sbd_entry_tls_prompt() {
     esac
     default=1; [[ "$kind" != self_signed ]] || default=2
     sbd_ui_options '[1] 系统 CA（自签不可用）' '[2] 公钥 pin' '[3] 携带证书信任'
+    local max_trust=3
+    if [[ "$profile" = hysteria2 || "$profile" = anytls ]] && sbd_core_supports certificate_sha256; then
+        sbd_ui_options '[4] 整证书 SHA-256（换证后须更新客户端）'
+        max_trust=4
+    fi
     while true; do
-        sbd_entry_number_prompt '客户端信任方式' 1 3 "$default" || return $?
+        sbd_entry_number_prompt '客户端信任方式' 1 "$max_trust" "$default" || return $?
         [[ "$kind" != self_signed || "$SBD_REPLY" != 1 ]] && break
         _error '自签证书须选择 pin 或证书信任'
     done
-    case "$SBD_REPLY" in 1) trust=system ;; 2) trust=pin ;; 3) trust=certificate ;; esac
+    case "$SBD_REPLY" in 1) trust=system ;; 2) trust=pin ;; 3) trust=certificate ;; 4) trust=cert_pin ;; esac
     if [[ "$choice" = 3 ]]; then
         SBD_TLS_REQUEST=$(jq -n --arg name "$name" --arg trust "$trust" '{kind:"self_signed",server_name:$name,trust:$trust}') || return 1
     elif [[ "$choice" = 4 ]]; then

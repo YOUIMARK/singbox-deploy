@@ -160,6 +160,11 @@ sbd_tls_client() {
         return 1
     fi
     case "$trust" in
+        cert_pin)
+            sbd_core_supports certificate_sha256 || { _error '当前核心不支持整证书 SHA-256'; return 1; }
+            pin=$(set -o pipefail; openssl x509 -in "$cert" -outform DER |
+                openssl dgst -sha256 -binary | openssl base64 -A) || return 1
+            jq -n --arg name "$name" --arg pin "$pin" '{enabled:true,server_name:$name,certificate_sha256:[$pin]}' ;;
         pin)
             pin=$(sbd_tls_pin "$cert") || return 1
             jq -n --arg name "$name" --arg pin "$pin" '{enabled:true,server_name:$name,certificate_public_key_sha256:[$pin]}' ;;

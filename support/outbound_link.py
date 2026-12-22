@@ -489,6 +489,26 @@ def packet_encoding_value(params):
     return value
 
 
+def certificate_pin(params, field, tls):
+    raw = params.get(field.lower())
+    if not raw:
+        return
+    if tls.get("reality"):
+        fail("Reality 不能同时使用整证书指纹")
+    # 分享链接通常使用十六进制。核心的字符串字段按 Base64 解码。
+    if re.fullmatch(r"[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}", raw):
+        digest = bytes.fromhex(raw.replace(":", ""))
+    else:
+        try:
+            digest = base64.b64decode(raw, validate=True)
+        except (ValueError, binascii.Error):
+            fail(f"{field} 不是有效的整证书 SHA-256")
+        if len(digest) != 32 or base64.b64encode(digest).decode() != raw:
+            fail(f"{field} 必须是 32 字节的整证书 SHA-256")
+    tls.pop("insecure", None)
+    tls["certificate_sha256"] = [base64.b64encode(digest).decode()]
+
+
 def parse_hysteria2(link):
     url = split_url(link)
     host, port = endpoint(url, 443)
@@ -517,11 +537,6 @@ def parse_hysteria2(link):
             "fp",
         },
     )
-    if params.get("pinsha256"):
-        fail(
-            "链接包含 pinSHA256（整证书 SHA-256）；sing-box 1.14.10 "
-            "只支持公钥 pin，不能无损导入"
-        )
     if "ech" in params:
         fail("链接包含 ECH 参数；当前模板没有完整 ECH 配置，不能无损导入")
     if "fp" in params:
@@ -531,6 +546,7 @@ def parse_hysteria2(link):
     tls = {"enabled": True, "server_name": sni}
     if bool_param(params, ("insecure", "allowinsecure"), "insecure", False):
         tls["insecure"] = True
+    certificate_pin(params, "pinSHA256", tls)
     alpn = alpn_value(params)
     if alpn:
         tls["alpn"] = alpn
@@ -615,11 +631,6 @@ def parse_anytls(link):
             "path",
         },
     )
-    if params.get("pcs"):
-        fail(
-            "链接包含 pcs（整证书 SHA-256）；sing-box 1.14.10 "
-            "只支持公钥 pin，不能无损导入"
-        )
     security = params.get("security", "tls").strip().lower()
     if security in ("", "none"):
         security = "tls"
@@ -655,6 +666,7 @@ def parse_anytls(link):
         utls = utls_value(params)
         if utls:
             tls["utls"] = utls
+    certificate_pin(params, "pcs", tls)
     alpn = alpn_value(params)
     if alpn:
         tls["alpn"] = alpn
@@ -1286,7 +1298,7 @@ def split_links(text):
 
 
 # 整段 Base64 可递归展开（最多 3 层）；批量模式逐条记录失败，不中断其余链接。
-def parse_many_collect(text, depth=0, skip_errors=False, prefix=""):
+def parse_many_collect(text, depth=0, skip_errors=False, prefix="", allow_pin=True):
     if depth > 3:
         fail("Base64 分享链接嵌套层数过多")
     if text is None:
@@ -1315,12 +1327,17 @@ def parse_many_collect(text, depth=0, skip_errors=False, prefix=""):
             nested = maybe_unwrap_base64(link)
             if nested is not None:
                 nested_results, nested_failures = parse_many_collect(
-                    nested, depth + 1, skip_errors, label + "."
+                    nested, depth + 1, skip_errors, label + ".", allow_pin
                 )
                 results.extend(nested_results)
                 failures.extend(nested_failures)
             else:
-                results.append(parse(link))
+                result = parse(link)
+                outbound = result[1]
+                if not allow_pin and "certificate_sha256" in outbound.get("tls", {}):
+                    field = "pinSHA256" if outbound["type"] == "hysteria2" else "pcs"
+                    fail(f"当前核心不支持 {field} 整证书指纹，不能无损导入")
+                results.append(result)
         except Exception as exc:
             message = str(exc) if isinstance(exc, (LinkError, ValueError, RecursionError)) else "解析器内部错误"
             if skip_errors:
@@ -1348,7 +1365,9 @@ def main():
     try:
         data = sys.stdin.read()
         if "--batch" in sys.argv[1:]:
-            results, failures = parse_many_collect(data, skip_errors=True)
+            results, failures = parse_many_collect(
+                data, skip_errors=True, allow_pin="--no-certificate-pin" not in sys.argv[1:]
+            )
             if not results:
                 fail("没有可导入的有效链接")
             if failures:

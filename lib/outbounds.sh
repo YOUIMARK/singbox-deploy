@@ -29,11 +29,13 @@ sbd_outbound_tag_exists() {
 
 sbd_outbound_parse_batch() {
     local content
+    local -a options=(--batch)
+    sbd_core_supports certificate_sha256 || options+=(--no-certificate-pin)
     if (($# == 0)); then
         _error '分享链接不能为空'
         return 1
     fi
-    content=$(printf '%s\n' "$@" | python3 -I "$SBD_APP/support/outbound_link.py" --batch) || return 1
+    content=$(printf '%s\n' "$@" | python3 -I "$SBD_APP/support/outbound_link.py" "${options[@]}") || return 1
     jq -e '
         type == "array" and length > 0 and
         all(.[];

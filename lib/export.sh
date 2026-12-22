@@ -71,13 +71,28 @@ sbd_share_tls_query() {
     local node="$1" protocol="$2" query sha
     jq -e '.client.tls.enabled==true and (.client.tls.server_name|type=="string" and length>0)' "$node" >/dev/null || { _error '分享资料缺少 TLS 或 SNI'; return 1; }
     # 这是 URI 的可表达性检查，不替代官方配置 Schema。
-    jq -e '.client.tls | (keys-["enabled","server_name","insecure","alpn","certificate_public_key_sha256","certificate","utls","reality"]|length)==0' "$node" >/dev/null || { _error 'URI 尚不能表达此 TLS 扩展，保留旧导出'; return 1; }
+    jq -e '.client.tls | (keys-["enabled","server_name","insecure","alpn","certificate_public_key_sha256","certificate_sha256","certificate","utls","reality"]|length)==0' "$node" >/dev/null || { _error 'URI 尚不能表达此 TLS 扩展，保留旧导出'; return 1; }
     query=$(jq -c '.client.tls as $tls | {sni:$tls.server_name} +
         (if $tls.insecure==true then {insecure:"1"} else {} end) +
         (if ($tls.alpn // [] | length)>0 then {alpn:($tls.alpn|if type=="array" then join(",") else . end)} else {} end) +
         (if $tls.utls.enabled==true then {fp:($tls.utls.fingerprint // "chrome")} else {} end)' "$node") || return 1
-    if jq -e '(.client.tls.certificate_public_key_sha256 // [] | length)>0 or (.client.tls.certificate // [] | length)>0' "$node" >/dev/null; then
+    if jq -e '.client.tls | has("certificate_sha256")' "$node" >/dev/null; then
+        [[ "$protocol" = hysteria2 || "$protocol" = anytls ]] || return 1
+        sha=$(python3 -I -c 'import base64, json, sys
+tls = json.load(sys.stdin)["client"]["tls"]
+pins = tls["certificate_sha256"]
+if isinstance(pins, str):
+    pins = [pins]
+if len(pins) != 1 or tls.get("reality") or tls.get("certificate_public_key_sha256") or tls.get("certificate"):
+    sys.exit(1)
+raw = base64.b64decode(pins[0], validate=True)
+if len(raw) != 32:
+    sys.exit(1)
+print(raw.hex())' < "$node" 2>/dev/null) || { _error '分享链接仅支持单个有效整证书指纹'; return 1; }
+    elif jq -e '(.client.tls.certificate_public_key_sha256 // [] | length)>0 or (.client.tls.certificate // [] | length)>0' "$node" >/dev/null; then
         sha=$(sbd_entry_text "$node" .share.certificate_sha256 完整证书指纹) || return 1
+    fi
+    if [[ -n "${sha:-}" ]]; then
         [[ "$sha" =~ ^[0-9A-Fa-f]{64}$ ]] || { _error '完整证书 SHA-256 无效，不能用 SPKI 公钥 pin 代替'; return 1; }
         if [[ "$protocol" = hysteria2 ]]; then
             query=$(jq --arg sha "$sha" '. + {insecure:"1",pinSHA256:$sha}' <<< "$query") || return 1
@@ -227,7 +242,7 @@ sbd_export_metadata_check() {
 sbd_export_certificate_pin_refresh() {
     local stage="$1" id="$2" node cert cert_id sha current content
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json") || return 1
-    jq -e '.tls_source.kind=="certificate" and ((.tls_source.trust // "system")=="pin" or (.tls_source.trust // "system")=="certificate")' <<< "$node" >/dev/null || return 0
+    jq -e '.tls_source.kind=="certificate" and (.tls_source.trust | IN("pin","certificate","cert_pin"))' <<< "$node" >/dev/null || return 0
     cert_id=$(jq -r '.tls_source.id // .certificate_id // empty' <<< "$node") || return 1
     cert=$(jq -r --arg id "$cert_id" '[.tls.certificates[]?|select(.id==$id)|.certificate_path][0] // empty' "$stage/registry.json") || return 1
     [[ -n "$cert" ]] || { _error '证书路径登记缺失，无法重建分享指纹'; return 1; }

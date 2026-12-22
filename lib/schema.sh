@@ -25,6 +25,19 @@ sbd_binary_version() {
 
 sbd_version() { sbd_binary_version "$SBD_BINARY"; }
 
+# 以当前安装的核心 Schema 为准，不根据管理器版本推测能力。
+sbd_core_supports() {
+    [[ -s "${SBD_SCHEMA:-}" ]] || return 1
+    jq -e --arg feature "$1" '
+        ."$defs" | if $feature=="certificate_sha256" then
+            .OutboundTLSOptions.properties.certificate_sha256 != null
+        elif $feature=="route_only" then
+            any(.RuleAction.oneOf[]?.properties; .action.const=="resolve" and .route_only.type=="boolean")
+        elif $feature=="on_demand" then
+            any(.Endpoint.oneOf[]?.properties; .type.const=="wireguard" and .on_demand.type=="boolean")
+        else false end' "$SBD_SCHEMA" >/dev/null
+}
+
 sbd_validate_schema() {
     python3 -I "$SBD_APP/support/validate_schema.py" "$@" || { _error '官方 JSON Schema 校验未通过'; return 1; }
 }

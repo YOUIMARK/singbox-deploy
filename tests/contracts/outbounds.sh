@@ -75,7 +75,7 @@ tag_scan_contract() {
 reject_contract() {
     t_seed
     local secret='Hy2Secret-import-test'
-    t_run 1 sbd_outbound_add_prompt <<< "hysteria2://$secret@example.com:443?sni=example.com&pinSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#Bad"$'\n'
+    t_run 1 sbd_outbound_add_prompt <<< "hysteria2://$secret@example.com:443?sni=example.com&pinSHA256=invalid#Bad"$'\n'
     t_contains "$CASE_TMP/output" 'pinSHA256'
     t_absent "$CASE_TMP/output" "$secret"
     t_unchanged

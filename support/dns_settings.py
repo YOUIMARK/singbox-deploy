@@ -181,20 +181,6 @@ def generated_tag(value, used):
     return tag
 
 
-# resolve 动作自身的参数；Rule 的其余字段都是匹配条件（sing-box 1.14 Schema 共 45 个），
-# 带任何匹配条件的 resolve 只覆盖部分流量，不能当作覆盖全部流量的全局规则。
-RESOLVE_ACTION_FIELDS = {
-    "action",
-    "server",
-    "strategy",
-    "client_subnet",
-    "disable_cache",
-    "disable_optimistic_cache",
-    "rewrite_ttl",
-    "timeout",
-}
-
-
 # 非最终动作不会终止规则遍历（官方文档：hijack-dns 为非最终动作，route/reject 才是
 # 最终动作）；缺省动作是最终动作 route。
 NON_FINAL_ACTIONS = {"sniff", "resolve", "hijack-dns", "route-options"}
@@ -212,22 +198,55 @@ ROUTE_MATCH_FIELDS = {
     "wifi_ssid", "wifi_bssid", "network_type", "network_is_expensive",
     "network_is_constrained", "network_interface_address", "interface_address",
     "default_interface_address", "preferred_by", "dns_search_domain",
-    "dns_server_address",
+    "dns_server_address", "gateway_mac_address",
 }
 
 
-def has_global_resolve_rule(rules):
+def global_resolves(rules):
     """全局 resolve 必须无匹配条件，且排在所有无条件的最终动作之前。"""
-    for rule in rules:
+    for index, rule in enumerate(rules):
         if not isinstance(rule, dict):
             continue
-        if rule.get("action") == "resolve" and set(rule) <= RESOLVE_ACTION_FIELDS:
-            return True
+        if policy.is_global_resolve(rule):
+            yield index, rule
         if rule.get("action", "route") not in NON_FINAL_ACTIONS and not (
             set(rule) & ROUTE_MATCH_FIELDS
         ):
-            return False
-    return False
+            break
+
+
+def has_global_resolve_rule(rules):
+    return next(global_resolves(rules), None) is not None
+
+
+def route_only(config, registry, mode):
+    if mode not in ("true", "false"):
+        raise ValueError("无效的代理目标解析方式")
+    policy.align(config, registry)
+    rules = policy.array(config, "route_rules")
+    matches = list(global_resolves(rules))
+    if len(matches) > 1:
+        raise ValueError("存在多条全局 resolve，请先检查路由规则")
+    if matches:
+        index, rule = matches[0]
+        if mode == "true":
+            rule["route_only"] = True
+        else:
+            rule.pop("route_only", None)
+        for rec in policy.records(registry, "route_rules"):
+            if rec["index"] == index:
+                rec["expected"] = copy.deepcopy(rule)
+    else:
+        # 保留最前面的嗅探和 DNS 劫持顺序，不改写有条件的 resolve。
+        index = 0
+        while index < len(rules) and rules[index].get("action") in ("sniff", "hijack-dns"):
+            index += 1
+        value = {"action": "resolve"}
+        if mode == "true":
+            value["route_only"] = True
+        policy.edit(config, registry, {"area": "route_rules", "action": "add",
+                    "id": "dns.default.resolve", "value": value, "position": index})
+    return []
 
 
 def switch(config, registry, address):
@@ -338,6 +357,9 @@ def summary(config):
     address = server_address(found[0]) if len(found) == 1 else "未设置" if not tag else "未知（默认上游缺失或重复）"
     strategy = dns.get("strategy", "auto")
     result = {"address": address, "strategy": STRATEGIES.get(strategy, f"未知（{strategy}）")}
+    matches = list(global_resolves(config.get("route", {}).get("rules", [])))
+    result["resolve_mode"] = ("未设置全局解析" if not matches else "多条全局解析规则" if len(matches) > 1
+                              else "仅用于路由" if matches[0][1].get("route_only") else "使用解析结果")
     rules = dns.get("rules", [])
     tags = [rule["server"] for rule in rules if rule.get("action") == "evaluate" and rule.get("tag") == "sd.dns." + rule.get("server", "")]
     expected = race_rules(tags)
@@ -362,21 +384,14 @@ def main():
         elif command == "summary":
             with open(sys.argv[2], encoding="utf-8") as stream:
                 result = summary(json.load(stream))
-        elif command == "switch":
+        elif command in ("switch", "switch-custom", "route-only"):
             stage, address = sys.argv[2:4]
             with open(stage + "/config.json", encoding="utf-8") as stream:
                 config = json.load(stream)
             with open(stage + "/registry.json", encoding="utf-8") as stream:
                 registry = json.load(stream)
-            removed = switch(config, registry, address)
-            result = {"config": config, "registry": registry, "removed": removed}
-        elif command == "switch-custom":
-            stage, address = sys.argv[2:4]
-            with open(stage + "/config.json", encoding="utf-8") as stream:
-                config = json.load(stream)
-            with open(stage + "/registry.json", encoding="utf-8") as stream:
-                registry = json.load(stream)
-            removed = switch_custom(config, registry, address)
+            change = {"switch": switch, "switch-custom": switch_custom, "route-only": route_only}[command]
+            removed = change(config, registry, address)
             result = {"config": config, "registry": registry, "removed": removed}
         elif command == "unchanged":
             config_path, registry_path, address = sys.argv[2:5]

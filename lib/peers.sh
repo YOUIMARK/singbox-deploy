@@ -53,6 +53,12 @@ sbd_peer_change() {
         exclude="$tag"
         kind=$(jq -r '.type' <<< "$old") || return 1
     fi
+    if [[ "$action" = on_demand ]]; then
+        sbd_core_supports on_demand || { _error '当前核心不支持 WireGuard 按需连接'; return 1; }
+        [[ "$area:$kind" = endpoints:wireguard && ( "$value" = true || "$value" = false ) ]] || { _error '按需连接参数无效'; return 1; }
+        value=$(jq --argjson enable "$value" 'if $enable then .on_demand=true else del(.on_demand) end' <<< "$old") || return 1
+        action=replace
+    fi
     if [[ "$action" = delete ]]; then value='{}'
     elif [[ "$action" = add || "$action" = replace ]]; then
         kind=$(jq -er '.type' <<< "$value") || { _error '缺少原生连接对象类型'; return 1; }
@@ -529,7 +535,8 @@ sbd_peer_list() {
     local wireguard cloudflared
     [[ -f "$SBD_CONFIG" ]] || { _error '配置尚未创建'; return 1; }
     wireguard=$(jq -r '.endpoints[]? | select(.type=="wireguard") |
-        "  \(.tag)\n    address: \(.address // "" | if type=="array" then join(",") else . end)\n    mtu: \(.mtu // 1408)\n    peers: \(.peers|length)\n    listen_port: \(.listen_port // 0)"' "$SBD_CONFIG") || { _error '读取连接对象失败'; return 1; }
+        "  \(.tag)\n    address: \(.address // "" | if type=="array" then join(",") else . end)\n    mtu: \(.mtu // 1408)\n    peers: \(.peers|length)\n    listen_port: \(.listen_port // 0)" +
+        (if .on_demand then "\n    按需连接: 开启" else "" end)' "$SBD_CONFIG") || { _error '读取连接对象失败'; return 1; }
     cloudflared=$(jq -r '.inbounds[]? | select(.type=="cloudflared") |
         "  \(.tag)\n    protocol: \(.protocol // "quic")\n    edge_ip_version: \(if (.edge_ip_version // 0)==0 then "auto" else (.edge_ip_version|tostring) end)\n    grace_period: \(.grace_period // "默认")\n    control_dialer.detour: \(.control_dialer.detour // "无")\n    tunnel_dialer.detour: \(.tunnel_dialer.detour // "无")\n    token: \(if (.token|length)>12 then (.token[0:6]+"…"+.token[-4:]) else "…" end)"' "$SBD_CONFIG") || { _error '读取连接对象失败'; return 1; }
     printf 'WireGuard / WARP endpoints:\n%s\n' "${wireguard:-  （无）}"
@@ -539,12 +546,15 @@ sbd_peer_list() {
 
 sbd_peers_menu() {
     local choice area base tag value rc page values
+    local -a options
     while true; do
-        sbd_ui_menu '隧道管理' '[1] 查看隧道' '[2] 添加 WARP' '[3] 添加 WireGuard' \
-            '[4] 添加 Cloudflare Tunnel' '[5] 修改 Cloudflare Tunnel（切换 token）' '[6] 删除隧道' '[0] 返回'
+        options=('[1] 查看隧道' '[2] 添加 WARP' '[3] 添加 WireGuard'
+            '[4] 添加 Cloudflare Tunnel' '[5] 修改 Cloudflare Tunnel（切换 token）' '[6] 删除隧道')
+        sbd_core_supports on_demand && options+=('[7] WireGuard / WARP 按需连接')
+        sbd_ui_menu '隧道管理' "${options[@]}" '[0] 返回'
         sbd_config_hint
         page="$SBD_UI_PAGE"
-        sbd_read_integer '请选择' 0 6 || return 0; choice="$SBD_REPLY"
+        sbd_read_integer '请选择' 0 "${#options[@]}" || return 0; choice="$SBD_REPLY"
         case "$choice" in
             0) return 0 ;;
             1) sbd_peer_list || return 1; sbd_ui_pause "$page"; continue ;;
@@ -577,6 +587,15 @@ sbd_peers_menu() {
                 sbd_policy_confirm || return $?
                 sbd_apply sbd_peer_change "$area" delete "$tag" || return 1
                 sbd_success '隧道已删除'; sbd_ui_pause "$page"; continue ;;
+            7)
+                values=$(jq -c '[.policy.endpoints[]?|select(.expected.type=="wireguard")|.id]' "$SBD_REGISTRY") || return 1
+                sbd_policy_pick "$values" '选择 WireGuard / WARP' || return $?; tag="$SBD_REPLY"
+                sbd_ui_options '[1] 开启按需连接' '[2] 关闭按需连接' '[0] 返回'
+                sbd_read_integer '连接方式' 0 2 || return 0
+                case "$SBD_REPLY" in 0) continue ;; 1) value=true ;; 2) value=false ;; esac
+                sbd_policy_confirm || continue
+                sbd_apply sbd_peer_change endpoints on_demand "$tag" "$value" || return 1
+                sbd_success '按需连接已更新'; sbd_ui_pause "$page"; continue ;;
         esac
         if [[ "$choice" != 2 ]]; then
             sbd_policy_confirm || return $?

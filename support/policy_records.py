@@ -292,10 +292,23 @@ def delete_at(values, owned, rec):
             r["index"] -= 1
 
 
+def is_global_resolve(rule):
+    return rule.get("action") == "resolve" and rule.keys() <= {
+        "action", "server", "strategy", "client_subnet", "disable_cache",
+        "disable_optimistic_cache", "rewrite_ttl", "timeout", "route_only",
+    }
+
+
 def prepend_defaults(config, registry, defaults):
     """补齐默认规则并重算托管规则位置；与默认规则完全相同的旧登记不再保留。"""
     align(config, registry)
     values, owned = array(config, "route_rules"), records(registry, "route_rules")
+    # 补齐默认规则时保留用户选定的解析方式，避免再插入一条普通 resolve。
+    pinned = [rule for rule in values if is_global_resolve(rule) and rule.get("route_only")]
+    if pinned and {"action": "resolve"} in defaults:
+        if sum(is_global_resolve(rule) for rule in values) != 1:
+            raise ValueError("存在多条全局 resolve，请先检查路由规则")
+        defaults = [pinned[0] if rule == {"action": "resolve"} else rule for rule in defaults]
     tunnel_groups = {
         f"reality-tunnel.{node['id']}"
         for node in registry.get("nodes", [])
