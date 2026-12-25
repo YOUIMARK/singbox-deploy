@@ -441,7 +441,83 @@ t_case 'Hysteria2 两侧带宽与 Gecko 自定义 URI 扩展' hy2_custom
 t_case 'Hysteria2 创建向导一次带宽询问并镜像双端' hy2_prompt_contract
 t_case 'Hysteria2 编辑管理：端口跳跃、两侧带宽与混淆' hy2_management
 t_case 'ignore_client_bandwidth 下服务端可独立修改且成对编辑保留数值' hy2_paired_bandwidth
+batch_create_contract() {
+    t_seed
+    local final before id
+    final=$(jq -r '.route.final' "$SBD_CONFIG") || exit 1
+    t_entry_save
+    t_run 2 sbd_entry_create_prompt <<< $'8\n2\n127.0.0.1\n19601\nexample.com\n\n3\nnode.example.com\n2\nn'
+    t_contains "$CASE_TMP/output" '[8] 批量创建'
+    t_entry_unchanged
+    t_assert '取消批量创建不产生修订' jq -e '.revision==0' "$SBD_STATE"
+
+    t_run 1 sbd_entry_create_prompt <<< $'8\nvless://example'
+    t_contains "$CASE_TMP/output" '这里不解析分享链接'
+    t_contains "$CASE_TMP/output" '请返回后使用首页 [5] 添加出口'
+    t_entry_unchanged
+    t_run 2 sbd_entry_create_prompt <<< $'8\n2,2'
+    t_contains "$CASE_TMP/output" '且不能重复'
+    t_entry_unchanged
+    t_run 1 sbd_entry_create_prompt <<< $'8\n5\n127.0.0.1\n19611\nexample.com\n\ny'
+    t_contains "$CASE_TMP/output" 'WS CDN 不支持批量创建'
+    t_contains "$CASE_TMP/output" '失败项:'
+    t_contains "$CASE_TMP/output" '批量创建没有成功项'
+    t_entry_unchanged
+
+    t_entry_add anytls
+    before="$NODE_ID"
+    t_run 0 sbd_entry_create_prompt <<< $'8\n2,4\n::1\n19501 19621\nexample.com\n批量\n3\nnode.example.com\n2\ny'
+    t_contains "$CASE_TMP/output" 'tag 冲突，已使用 anytls-19501-2'
+    t_contains "$CASE_TMP/output" '批量创建完成: 成功 2 项，失败 0 项'
+    t_assert '原节点保留' jq -e --arg id "$before" '[.nodes[].id]|index($id)!=null' "$SBD_REGISTRY"
+    t_assert '重复端口使用自动 tag 后缀' jq -e '[.inbounds[].tag]|index("anytls-19501-2")!=null and index("ss-19621")!=null' "$SBD_CONFIG"
+    t_assert 'Shadowsocks 批量默认算法与双栈监听' jq -e '.inbounds[]|select(.tag=="ss-19621")|.method=="aes-256-gcm" and (has("network")|not)' "$SBD_CONFIG"
+    t_assert '批量创建不改默认路由' test "$(jq -r '.route.final' "$SBD_CONFIG")" = "$final"
+    t_run 0 sbd_check_config
+
+    id=$(jq -r '.nodes[-1].id' "$SBD_REGISTRY") || exit 1
+    ready="$CASE_TMP/port-held"
+    rm -f -- "$ready"
+    python3 -I -c 'import os, socket, sys, time
+port = int(sys.argv[1])
+ready = sys.argv[2]
+parent = os.getppid()
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", port))
+sock.listen(1)
+with open(ready, "w", encoding="utf-8") as handle:
+    handle.write("ready\n")
+while os.getppid() == parent:
+    time.sleep(0.2)
+' 19631 "$ready" >"$CASE_TMP/port-held.out" 2>"$CASE_TMP/port-held.err" &
+    holder=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do
+        [[ -f "$ready" ]] && break
+        sleep 0.1
+    done
+    if [[ ! -f "$ready" ]]; then
+        echo '占用端口进程未就绪' >&2
+        cat "$CASE_TMP/port-held.err" >&2 || true
+        kill "$holder" 2>/dev/null || true
+        wait "$holder" 2>/dev/null || true
+        exit 1
+    fi
+    t_run 0 sbd_entry_create_prompt <<< $'8\n4,2\n127.0.0.1\n19641 19631\nexample.com\n\n3\nnode.example.com\n2\ny'
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    t_contains "$CASE_TMP/output" '批量创建完成: 成功 1 项，失败 1 项'
+    t_contains "$CASE_TMP/output" '失败项:'
+    t_contains "$CASE_TMP/output" '创建或校验未通过'
+    t_contains "$CASE_TMP/output" '候选生成或校验失败，活跃事实未变更'
+    t_assert '同批成功项已提交' jq -e '[.inbounds[].tag]|index("ss-19641")!=null' "$SBD_CONFIG" >/dev/null
+    t_assert '占用端口失败项未写入' jq -e '[.inbounds[].listen_port]|index(19631)==null' "$SBD_CONFIG" >/dev/null
+    t_assert '同批失败不回滚先前成功项' jq -e --arg id "$id" '[.nodes[].id]|index($id)!=null' "$SBD_REGISTRY" >/dev/null
+    t_assert '失败项没有改默认路由' test "$(jq -r '.route.final' "$SBD_CONFIG")" = "$final"
+    t_run 0 sbd_check_config
+}
+
 t_case '精简向导真实创建、自动分享、JSON 交付和 EOF 语义' create_prompt_contract
+t_case '批量创建：取消不落盘、拒绝分享链接、重复编号、CDN 失败项、tag 后缀和同批成功保留' batch_create_contract
 t_case 'Reality 创建时选择直连或 Tunnel 握手' reality_mode_prompt_contract
 t_case '添加节点时导入自定义 PEM 证书并选择客户端信任' custom_certificate_prompt_contract
 t_case 'VLESS Reality Tunnel 创建、规则与导出' reality_tunnel_contract

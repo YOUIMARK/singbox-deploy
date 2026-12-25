@@ -1274,12 +1274,260 @@ sbd_entry_hy2_actions() {
     sbd_ui_options '[0] 返回节点选择'
 }
 
+# 批量创建只生成本机入站。分享链接仍走首页 [5] 添加出口，不在这里解析。
+sbd_entry_batch_tokens() {
+    local raw="$1" token
+    local -a tokens=()
+    raw="${raw//，/ }"; raw="${raw//、/ }"; raw="${raw//,/ }"; raw="${raw//；/ }"; raw="${raw//;/ }"
+    read -ra tokens <<< "$raw" || true
+    for token in "${tokens[@]}"; do printf '%s\n' "$token"; done
+}
+
+sbd_entry_batch_choices() {
+    local raw="$1" maximum="$2" token low high n
+    local -a choices=()
+    local -A seen=()
+    while IFS= read -r token; do
+        [[ -n "$token" ]] || continue
+        if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            low=$(sbd_integer "${BASH_REMATCH[1]}" 1 "$maximum") || return 1
+            high=$(sbd_integer "${BASH_REMATCH[2]}" 1 "$maximum") || return 1
+            (( low <= high )) || return 1
+            for ((n=low; n<=high; n++)); do
+                [[ -z "${seen[$n]:-}" ]] || return 1
+                seen[$n]=1
+                choices+=("$n")
+            done
+        else
+            n=$(sbd_integer "$token" 1 "$maximum") || return 1
+            [[ -z "${seen[$n]:-}" ]] || return 1
+            seen[$n]=1
+            choices+=("$n")
+        fi
+    done < <(sbd_entry_batch_tokens "$raw")
+    ((${#choices[@]} > 0)) || return 1
+    printf '%s\n' "${choices[@]}"
+}
+
+sbd_entry_batch_profiles() {
+    local choice parsed rc=0
+    SBD_ENTRY_BATCH_PROFILES=()
+    parsed=$(sbd_entry_batch_choices "$1" 7 2>/dev/null) || rc=$?
+    if ((rc != 0)); then
+        _error '配置档编号须为 1 到 7，支持 1,2,6 或 1-3，且不能重复'
+        return 1
+    fi
+    while IFS= read -r choice; do
+        [[ -n "$choice" ]] || continue
+        case "$choice" in
+            1) SBD_ENTRY_BATCH_PROFILES+=(hysteria2) ;;
+            2) SBD_ENTRY_BATCH_PROFILES+=(anytls) ;;
+            3) SBD_ENTRY_BATCH_PROFILES+=(anyreality) ;;
+            4) SBD_ENTRY_BATCH_PROFILES+=(shadowsocks) ;;
+            5) SBD_ENTRY_BATCH_PROFILES+=(vmess_ws) ;;
+            6) SBD_ENTRY_BATCH_PROFILES+=(vless_reality) ;;
+            7) SBD_ENTRY_BATCH_PROFILES+=(vless_ws) ;;
+            *) _error '配置档编号无效'; return 1 ;;
+        esac
+    done <<< "$parsed"
+    ((${#SBD_ENTRY_BATCH_PROFILES[@]} > 0)) || { _error '未选择任何配置档'; return 1; }
+}
+
+sbd_entry_batch_ports() {
+    local raw="$1" expected="$2" port parsed rc=0 count=0
+    SBD_ENTRY_BATCH_PORTS=()
+    parsed=$(sbd_entry_batch_choices "$raw" 65535 2>/dev/null) || rc=$?
+    if ((rc != 0)); then
+        _error '端口列表须为 1 到 65535，支持 19001,19002 或 19001-19003，且不能重复'
+        return 1
+    fi
+    while IFS= read -r port; do
+        [[ -n "$port" ]] || continue
+        SBD_ENTRY_BATCH_PORTS+=("$port")
+        count=$((count+1))
+    done <<< "$parsed"
+    (( count == expected )) || { _error "端口数量须与配置档一致：需要 $expected 个，实际 $count 个"; return 1; }
+}
+
+sbd_entry_batch_secret() {
+    local profile="$1" method="${2:-}" value
+    case "$profile" in
+        hysteria2|anytls|anyreality)
+            value=$("$SBD_BINARY" generate rand --hex 16) || return 1
+            [[ "$value" =~ ^[0-9a-f]{32}$ ]] || return 1
+            ;;
+        shadowsocks)
+            if [[ "$method" = aes-256-gcm ]]; then
+                value=$("$SBD_BINARY" generate rand --hex 16) || return 1
+            else
+                value=$("$SBD_BINARY" generate rand --base64 32) || return 1
+            fi
+            sbd_entry_ss_key "$method" <<< "$value" >/dev/null || return 1
+            ;;
+        vmess_ws|vless_ws|vless_reality)
+            value=$("$SBD_BINARY" generate uuid) || return 1
+            value=$(sbd_entry_uuid <<< "$value") || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$value"
+}
+
+sbd_entry_batch_base_tag() {
+    case "$1" in
+        hysteria2) printf 'hysteria2-%s\n' "$2" ;;
+        anytls) printf 'anytls-%s\n' "$2" ;;
+        anyreality) printf 'anytls-reality-%s\n' "$2" ;;
+        shadowsocks) printf 'ss-%s\n' "$2" ;;
+        vmess_ws) printf 'vmess-ws-%s\n' "$2" ;;
+        vless_reality) printf 'vless-reality-%s\n' "$2" ;;
+        vless_ws) printf 'vless-ws-%s\n' "$2" ;;
+        *) return 1 ;;
+    esac
+}
+
+sbd_entry_batch_request() {
+    local profile="$1" port="$2" listen="$3" server="$4" name="$5" secret="$6" source="${7:-}" method="${8:-}"
+    case "$profile" in
+        hysteria2)
+            jq -n --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" \
+                --rawfile password <(printf '%s' "$secret") --argjson source "$source" \
+                '{profile:"hysteria2",name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$port,password:$password,tls_source:$source,server_options:{bbr_profile:"standard"},client_options:{bbr_profile:"standard"}}'
+            ;;
+        anytls|anyreality)
+            jq -n --arg profile "$profile" --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" \
+                --rawfile password <(printf '%s' "$secret") --argjson source "$source" \
+                '{profile:$profile,name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$port,password:$password,tls_source:$source}'
+            ;;
+        shadowsocks)
+            jq -n --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" \
+                --arg method "$method" --rawfile password <(printf '%s' "$secret") \
+                '{profile:"shadowsocks",name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$port,method:$method,network:"both",password:$password}'
+            ;;
+        vless_reality)
+            jq -n --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" \
+                --rawfile uuid <(printf '%s' "$secret") --argjson source "$source" \
+                '{profile:"vless_reality",name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$port,uuid:$uuid,tls_source:$source}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+sbd_entry_create_batch_prompt() {
+    local raw listen server prefix source_tls='' source_reality='' method=aes-256-gcm
+    local count i profile port name secret request label tag id base
+    local -a failed=() created=()
+    local need_tls=false need_reality=false
+    sbd_ui_begin '批量创建节点'
+    sbd_info '只创建本机入站；粘贴分享链接请返回后使用首页 [5] 添加出口'
+    sbd_info '配置档沿用上方编号：1 Hysteria2、2 AnyTLS、3 AnyReality、4 Shadowsocks、6 VLESS+Reality Vision'
+    sbd_info '5/7 是 WS CDN，会作为失败项跳过；请改用单节点创建填写 CDN 参数'
+    sbd_info '可用 1,2,6 或 1-3，也支持中英文逗号、分号、顿号和空格'
+    sbd_version >/dev/null || return 1
+    if [[ -f "$SBD_CONFIG" ]]; then sbd_check_config || return 1; fi
+    while true; do
+        sbd_read_required '配置档列表' || return $?
+        raw="$SBD_REPLY"
+        if [[ "$raw" == *"://"* ]]; then
+            _error '这里不解析分享链接；请返回后使用首页 [5] 添加出口'
+            return 1
+        fi
+        sbd_entry_batch_profiles "$raw" && break
+    done
+    count=${#SBD_ENTRY_BATCH_PROFILES[@]}
+    for profile in "${SBD_ENTRY_BATCH_PROFILES[@]}"; do
+        case "$profile" in
+            hysteria2|anytls) need_tls=true ;;
+            anyreality|vless_reality) need_reality=true ;;
+        esac
+    done
+    sbd_info "共 $count 项；每项单独提交，失败项回滚且不影响已成功项"
+    sbd_entry_listen_prompt || return $?; listen="$SBD_REPLY"
+    while true; do
+        sbd_read_required "监听端口列表（需要 $count 个，可用 19001,19002 或 19001-19003）" || return $?
+        sbd_entry_batch_ports "$SBD_REPLY" "$count" && break
+    done
+    sbd_entry_server_prompt || return $?; server="$SBD_REPLY"
+    sbd_read_optional '显示名前缀（留空则使用 配置档-端口）' || return $?
+    prefix="$SBD_REPLY"
+    if [[ "$need_tls" = true ]]; then
+        sbd_info '普通 TLS 节点共用这一次证书来源；自签或自定义证书会为每项单独生成或导入'
+        sbd_entry_tls_prompt anytls "$server" || return $?; source_tls="$SBD_TLS_REQUEST"
+    fi
+    if [[ "$need_reality" = true ]]; then
+        sbd_info 'Reality 节点共用这一次伪装域名和握手方式；密钥与 short_id 仍按项生成'
+        sbd_entry_tls_prompt anyreality "$server" || return $?; source_reality="$SBD_TLS_REQUEST"
+    fi
+    sbd_info "Shadowsocks 批量默认算法: $method；凭据由核心随机生成"
+    sbd_info 'tag 与现有入站冲突时沿用自动后缀，例如 anytls-19001-2'
+    sbd_read_required '确认批量创建并按项提交？输入 y 确认，其他输入取消' || return $?
+    [[ "$SBD_REPLY" = y ]] || return 2
+    for ((i=0; i<count; i++)); do
+        profile="${SBD_ENTRY_BATCH_PROFILES[$i]}"
+        port="${SBD_ENTRY_BATCH_PORTS[$i]}"
+        label="[$((i+1))/$count] $profile:$port"
+        if [[ -n "$prefix" ]]; then name="$prefix-$profile-$port"; else name="$profile-$port"; fi
+        case "$profile" in
+            vmess_ws|vless_ws)
+                _error "$label 失败: WS CDN 不支持批量创建，请改用单节点创建"
+                failed+=("$label WS CDN 不支持批量创建")
+                continue
+                ;;
+        esac
+        if ! secret=$(sbd_entry_batch_secret "$profile" "$method"); then
+            _error "$label 失败: 凭据生成失败"
+            failed+=("$label 凭据生成失败")
+            continue
+        fi
+        case "$profile" in
+            hysteria2|anytls) request=$(sbd_entry_batch_request "$profile" "$port" "$listen" "$server" "$name" "$secret" "$source_tls") || request='' ;;
+            anyreality|vless_reality) request=$(sbd_entry_batch_request "$profile" "$port" "$listen" "$server" "$name" "$secret" "$source_reality") || request='' ;;
+            shadowsocks) request=$(sbd_entry_batch_request "$profile" "$port" "$listen" "$server" "$name" "$secret" '' "$method") || request='' ;;
+            *) request='' ;;
+        esac
+        if [[ -z "$request" ]]; then
+            _error "$label 失败: 构造创建请求失败"
+            failed+=("$label 构造创建请求失败")
+            continue
+        fi
+        if sbd_entry_submit "$request"; then
+            id="$SBD_NEW_ENTRY_ID"
+            tag=$(jq -r --arg id "$id" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || tag=''
+            base=$(sbd_entry_batch_base_tag "$profile" "$port") || base=''
+            if [[ -n "$tag" && "$tag" != "$base" ]]; then
+                sbd_info "$label 已提交: $id；tag 冲突，已使用 $tag"
+            else
+                sbd_info "$label 已提交: $id${tag:+（$tag）}"
+            fi
+            created+=("$id")
+        else
+            _error "$label 失败: 创建或校验未通过，该项已回滚，已成功项保留"
+            failed+=("$label 创建或校验未通过")
+        fi
+    done
+    if ((${#failed[@]})); then
+        sbd_info '失败项:'
+        local item
+        for item in "${failed[@]}"; do sbd_info "  $item"; done
+    fi
+    if ((${#created[@]})); then
+        sbd_success "批量创建完成: 成功 ${#created[@]} 项，失败 ${#failed[@]} 项；未改 route.final"
+        sbd_service_after_change || sbd_info '成功项已提交，但服务尚未运行；按上方提示处理后客户端才能连接'
+        sbd_ui_pause
+        return 0
+    fi
+    _error '批量创建没有成功项'
+    return 1
+}
+
 sbd_entry_create_prompt() {
     local choice profile listen port server password name source options='{}' request network
     sbd_ui_begin '添加节点'
     sbd_ui_options '[1] Hysteria2' '[2] AnyTLS' '[3] AnyReality' \
-        '[4] Shadowsocks' '[5] VMess+WS CDN' '[6] VLESS+Reality Vision' '[7] VLESS+WS CDN' '[0] 返回上一级'
-    sbd_read_integer '选择配置档' 0 7 || return $?; choice="$SBD_REPLY"
+        '[4] Shadowsocks' '[5] VMess+WS CDN' '[6] VLESS+Reality Vision' '[7] VLESS+WS CDN' \
+        '[8] 批量创建' '[0] 返回上一级'
+    sbd_read_integer '选择配置档' 0 8 || return $?; choice="$SBD_REPLY"
+    if [[ "$choice" = 8 ]]; then sbd_entry_create_batch_prompt; return $?; fi
     [[ "$choice" != 0 ]] || return 2
     sbd_version >/dev/null || return 1
     if [[ -f "$SBD_CONFIG" ]]; then sbd_check_config || return 1; fi
