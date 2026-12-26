@@ -453,7 +453,7 @@ sbd_rule_set_remove() {
 # 列出可被路由规则引用的规则集；脚本托管与手工写入的都包括。
 sbd_route_rule_set_values() {
     jq -c '[.route.rule_set[]? | .tag | if type=="array" then .[] else . end
-        | select(type=="string" and length>0)] | unique' "$1"
+        | select(type=="string" and length>0 and (startswith("sbd-quota-")|not))] | unique' "$1"
 }
 
 # 列出可用于 inbound 匹配的入站与 endpoint 标识。

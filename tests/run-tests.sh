@@ -51,6 +51,7 @@ SLOW_SUITES=(
     contracts/resolver.sh
     contracts/rules.sh
     contracts/time.sh
+    contracts/users.sh
     alignment/classic.sh
     alignment/engine.sh
     alignment/entries.sh

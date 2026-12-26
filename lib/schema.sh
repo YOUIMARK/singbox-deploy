@@ -125,7 +125,12 @@ sbd_check_config_tidy_locked() {
     elif ! python3 -I "$SBD_APP/support/policy_records.py" refs "$stage"; then
         _error '当前配置的策略引用无效，未同步管理登记'
         rc=1
-    elif ! sbd_policy_reconcile "$stage"; then
+    # 整理只更新策略登记。剥离限额规则前保留已校验的核心输出，无须再次生成和校验配置。
+    elif [[ -d "$SBD_STATE_DIR/users" ]] && ! cp -- "$stage/config.json" "$stage/full.json"; then
+        rc=1
+    elif ! sbd_users_stage strip "$stage" || ! sbd_policy_reconcile "$stage"; then
+        rc=1
+    elif [[ -f "$stage/full.json" ]] && ! mv -- "$stage/full.json" "$stage/config.json"; then
         rc=1
     else
         # 登记先落盘：整理只改缩进不改语义，任一写入失败时登记与配置仍语义一致。

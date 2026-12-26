@@ -16,6 +16,7 @@ lib/resolver.sh
 lib/peers.sh
 lib/tls.sh
 lib/observe.sh
+lib/users.sh
 lib/console.sh
 presets/base.json
 support/validate_schema.py
@@ -24,4 +25,6 @@ support/dns_settings.py
 support/outbound_link.py
 support/warp.py
 support/uninstall_plan.py
+support/users.py
+support/traffic.py
 SHA256SUMS

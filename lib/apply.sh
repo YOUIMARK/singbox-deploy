@@ -318,7 +318,9 @@ sbd_apply_locked() {
     revision=$(sbd_integer "$revision" 0 999999998) || { _error '旧修订号无效'; sbd_work_remove "$dir"; return 1; }
     # 提前登记恢复源，使候选使用的独立材料也能在中断后回收；活跃配置尚未改变。
     sbd_snapshot "$dir" "$runtime" || { _error '快照失败，未替换活跃事实；保留现场'; return 1; }
-    if ! ( sbd_policy_reconcile "$stage" && "$callback" "$stage" "$@" ) || ! sbd_records_check "$stage" || ! sbd_prepare_config "$stage"; then
+    if ! ( sbd_users_stage strip "$stage" && sbd_policy_reconcile "$stage" &&
+            "$callback" "$stage" "$@" && sbd_users_stage attach "$stage" ) ||
+        ! sbd_records_check "$stage" || ! sbd_prepare_config "$stage"; then
         _error '候选生成或校验失败，活跃事实未变更'
         sbd_material_cleanup "$dir/journal.json" created_materials || return 1
         sbd_work_remove "$dir"
@@ -533,6 +535,10 @@ sbd_history_restore_locked() {
     [[ -d "$previous" ]] || { _error '没有最近恢复源'; return 1; }
     sbd_journal_valid "$previous" || return 1
     kind=$(jq -r .kind "$previous/journal.json") || return 1
+    if [[ "$kind" != engine && -f "$previous/before/registry" ]] &&
+        ! jq -e --slurpfile old "$previous/before/registry" '.sharing == $old[0].sharing' "$SBD_REGISTRY" >/dev/null; then
+        _error '此次恢复会改变用户授权或账期，请通过用户管理调整'; return 1
+    fi
     runtime=unchanged; [[ "$kind" = install ]] || runtime=$(sbd_service_state) || return 1
     mkdir -p "$active" || { _error '创建恢复候选失败'; return 1; }
     cp -a "$previous" "$destination" || { _error '保存完整恢复目标失败'; sbd_work_remove "$active"; return 1; }

@@ -32,6 +32,10 @@ sbd_service_claim() {
 # 以 /proc/<pid>/exe 指向本部署二进制作为运行事实；核心包被替换后路径可能带 " (deleted)" 后缀。
 sbd_service_process_running() {
     local path target
+    if [[ "$SBD_SERVICE" = *-users ]]; then
+        sbd_users_running
+        return
+    fi
     [[ -n "${SBD_BINARY:-}" ]] || return 1
     for path in /proc/[0-9]*/exe; do
         target=$(readlink "$path" 2>/dev/null) || continue
@@ -84,6 +88,11 @@ sbd_service_action() (
     case "$action" in restart|start|stop) ;; *) _error '不支持的服务动作'; return 1 ;; esac
     backend=$(sbd_backend) || return 1
     sbd_service_claim "$backend" || return 1
+    if [[ "$SBD_SERVICE" != *-users && "$action" != start && -f "$SBD_ROOT/run/users.online" ]]; then
+        if [[ "$action" = stop || "$(sbd_service_state 2>/dev/null)" = running ]]; then
+            sbd_users_flush || _error '停机前流量补采超时，最后一段用量可能有误差'
+        fi
+    fi
     # OpenRC 启动的守护进程不能继承管理器写锁。
     if [[ -n "${SBD_WRITE_FD:-}" ]]; then exec {SBD_WRITE_FD}>&-; fi
     case "$backend" in
@@ -541,6 +550,7 @@ sbd_uninstall_plan() {
 sbd_uninstall_locked() {
     local mode="$1" expected="$2" plan backend service rotate content helper="$SBD_WORK/uninstall-helper.py" path
     sbd_recover_locked || return 1
+    [[ ! -d "$SBD_STATE_DIR/users" ]] || { _error '请先在用户管理中关闭共享并移除监控服务'; return 1; }
     backend=$(sbd_backend) && service=$(sbd_service_file "$backend") && rotate=$(sbd_logrotate_file) || return 1
     [[ ! -e "$service" ]] || sbd_service_claim "$backend" || return 1
     if [[ -e "$SBD_COMMAND" || -L "$SBD_COMMAND" ]]; then
