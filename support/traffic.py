@@ -16,6 +16,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from users import OWNER, blocked, gate, managed_nodes, period, read, require, write, zone
 
+# SubscribeConnectionsRequest.interval 是纳秒 varint。默认 1 秒，接近限额时改为 50 毫秒。
+FAST_INTERVAL = b"\x08\x80\xe1\xeb\x17"
+FAST_MARGIN = 128_000_000  # 约能覆盖 1 Gbit/s 的一次常规采样
+
 
 # daemon/started_service.proto。只解本功能需要的两种 wire type，跳过其他定长字段。
 def fields(data):
@@ -120,10 +124,10 @@ def disconnect(api, ident):
         conn.close()
 
 
-def subscribe(api):
+def subscribe(api, fast):
     """主线程持有套接字。仅在收到快照后启动阻塞读，退出时主动唤醒读线程。"""
     messages = queue.Queue(64)
-    conn, response = request(api, "SubscribeConnections")
+    conn, response = request(api, "SubscribeConnections", FAST_INTERVAL if fast else b"")
 
     def receive():
         try:
@@ -178,6 +182,7 @@ class Meter:
         self.closed = OrderedDict.fromkeys(self.state.pop("closed"))
         self.dirty = False
         self.denied = {}
+        self.fast_until = 0
         self.last_save = time.monotonic()
         self.group = None
 
@@ -194,6 +199,22 @@ class Meter:
                 self.state["reset"].pop(key, None)
                 self.dirty = True
         self.rollover()
+        # 调低限额时，已有长连接也应立即切换采样间隔。
+        for key in {key for key, _, _ in self.live.values()} & self.users.keys():
+            self.check_quota(key)
+
+    def check_quota(self, key):
+        user = self.users[key]
+        if not user["enabled"] or not user["limit"]:
+            return False
+        left = user["limit"] - sum(self.totals[key])
+        if 0 < left <= FAST_MARGIN:
+            # 流量暂停几秒再降频，避免间歇传输反复重建全量快照。
+            self.fast_until = time.monotonic() + 3
+        return left <= 0
+
+    def fast(self):
+        return time.monotonic() < self.fast_until
 
     def rollover(self, now=None):
         schedule = [self.group["day"], self.group["zone"]]
@@ -215,11 +236,15 @@ class Meter:
         # 首帧含活跃连接和最多 1000 条最近关闭的连接。重连时按 UUID 去重，
         # 关流按最终绝对值补差，跨账期仅清用量，保留在途连接的计数起点。
         seen = set()
+        urgent = False
         for ident, name, up, down, closed in decode_events(data, first):
             if ident in self.closed:
+                if first:
+                    self.closed.move_to_end(ident)
                 continue
             current = self.live.get(ident)
-            if current is None:
+            new = current is None
+            if new:
                 key = self.names.get(name)
                 if key is None:
                     continue
@@ -229,26 +254,37 @@ class Meter:
             key, old_up, old_down = current
             if name is None:
                 up, down = old_up + up, old_down + down
+            changed = up > old_up or down > old_down
             # 断线跨过账期后，首帧可能回放上月已结束且此前未见的短连接。
             if key in self.totals and (not closed or closed >= self.start_ms):
-                self.totals[key][0] += max(0, up - old_up)
-                self.totals[key][1] += max(0, down - old_down)
+                total = self.totals[key]
+                total[0] += max(0, up - old_up)
+                total[1] += max(0, down - old_down)
+                if self.denied.get(key):
+                    # 规则热更新完成前仍可能有新连接进入。
+                    urgent |= new and closed is None
+                elif new or changed:
+                    urgent |= self.check_quota(key)
             if closed is not None:
                 del self.live[ident]
                 self.closed[ident] = None
-                if len(self.closed) > 1000:
-                    self.closed.popitem(last=False)
                 self.dirty = True
             else:
-                if up > old_up or down > old_down:
+                if changed:
                     self.dirty = True
                 current[1:] = max(up, old_up), max(down, old_down)
                 if first:
                     seen.add(ident)
+        # 重订阅的快照顺序可能与本地不同，整帧去重后再淘汰旧 ID。
+        while len(self.closed) > 1000:
+            self.closed.popitem(last=False)
         if first:
             for ident in self.live.keys() - seen:
                 del self.live[ident]
                 self.dirty = True
+        elif urgent:
+            # 一帧内可能有多个节点同时到量，合并处理，不等下一次维护。
+            self.enforce()
 
     def save(self):
         if self.dirty:
@@ -330,19 +366,24 @@ def monitor(root):
             meter.rollover()
             meter.enforce(force=True, connected=False)
             try:
-                with closing(subscribe(meter.group["api"])) as frames:
+                fast = meter.fast()
+                with closing(subscribe(meter.group["api"], fast)) as frames:
                     meter.events(next(frames), True)
                     applied = meter.enforce(force=True)
+                    if fast != meter.fast():
+                        continue
                     online.touch()
                     if requested and applied:
                         sync.unlink(missing_ok=True)
                     for data in frames:
                         if data is not None:
                             meter.events(data, False)
-                            continue
-                        meter.rollover()
-                        meter.enforce()
-                        if sync.exists() or (not pending.exists() and reg.stat().st_mtime_ns != stamp):
+                        else:
+                            meter.rollover()
+                            meter.enforce()
+                            if sync.exists() or (not pending.exists() and reg.stat().st_mtime_ns != stamp):
+                                break
+                        if fast != meter.fast():
                             break
             except (OSError, ValueError, http.client.HTTPException) as error:
                 if online.exists() or not isinstance(error, ConnectionRefusedError):

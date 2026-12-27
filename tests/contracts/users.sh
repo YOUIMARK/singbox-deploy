@@ -182,6 +182,53 @@ assert m.totals["owner"] == [90, 10] and len(m.closed) == 2
 assert m.save()
 m.events(batch + b"\x10\x01", True)
 assert not m.dirty and m.totals["owner"] == [90, 10]
+
+# 重订阅时即使最新关闭的连接排在最前，也不能提前挤掉尚未回放的 ID。
+shared = b"".join(closed(i, boundary) for i in range(3, 1002))
+m.events(shared + closed(1002, boundary) + b"\x10\x01", True)
+replay = closed(1003, boundary) + shared + b"\x10\x01"
+for _ in range(2):
+    m.events(replay, True)
+    assert len(m.closed) == 1000 and m.totals["owner"] == [90180, 10020]
+PY
+}
+
+users_sampling() {
+    t_run 0 python3 -I -B -S - "$ROOT/support" "$CASE_TMP" <<'PY'
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from users import account, write
+from traffic import FAST_INTERVAL, Meter, fields
+
+assert dict(fields(FAST_INTERVAL)) == {1: 50_000_000}
+directory = Path(sys.argv[2])
+write(directory / "ledger.json", dict(version=1, totals={}, live={}, closed=[], reset={}))
+m = Meter(directory)
+u = account("本人", 10**9)
+u["nodes"]["n"] = True
+reg = dict(nodes=[dict(id="n", inbound_tag="tag", profile="vless_ws")],
+           sharing=dict(day=1, zone="UTC", users=dict(owner=u), api={}))
+m.configure(reg)
+with patch("traffic.time.monotonic", return_value=10) as clock, patch("traffic.decode_events") as decode:
+    decode.return_value = [("a", (b"tag", b"n"), 1, 0, None)]
+    m.events(b"", False)
+    assert not m.fast()
+    u["limit"] = 10
+    m.configure(reg)
+    assert m.fast()
+    clock.return_value = 14
+    m.events(b"", True)
+    assert not m.fast() and m.totals["owner"] == [1, 0]
+    decode.return_value = [("a", None, 3, 5, None)]
+    m.events(b"", False)
+    assert m.fast() and not m.denied.get("owner")
+    decode.return_value = [("a", None, 0, 1, None)]
+    with patch("traffic.disconnect") as close:
+        m.events(b"", False)
+        close.assert_called_once_with({}, "a")
+    assert m.denied["owner"] and m.totals["owner"] == [4, 6]
 PY
 }
 
@@ -240,6 +287,7 @@ t_case '六种配置档双核心回环跨节点统计、短连接、断流隔离
 t_case '拒绝 SS、未登记用户和异常凭据，保留原配置' users_reject
 t_case '账期时区、月末、字节精度和人工停用' users_calendar
 t_case '过滤上期关闭事件、拒绝异常整帧、忽略无关节点损坏' users_replay
+t_case '临近限额加速、空闲降频和到量当帧断流' users_sampling
 t_case '恢复超额规则、失效的在线标记、脚本更新和账本缺失保护' users_repair
 t_case 'OpenRC 监控服务渲染、启停与清理' users_openrc
 t_finish
