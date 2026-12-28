@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from users import OWNER, blocked, gate, managed_nodes, period, read, require, write, zone
 
+CLOSED_WINDOW = 1000  # 首帧最多回放的已关闭连接数
 # SubscribeConnectionsRequest.interval 是纳秒 varint。默认 1 秒，接近限额时改为 50 毫秒。
 FAST_INTERVAL = b"\x08\x80\xe1\xeb\x17"
 FAST_MARGIN = 128_000_000  # 约能覆盖 1 Gbit/s 的一次常规采样
@@ -275,8 +276,10 @@ class Meter:
                 current[1:] = max(up, old_up), max(down, old_down)
                 if first:
                     seen.add(ident)
-        # 重订阅的快照顺序可能与本地不同，整帧去重后再淘汰旧 ID。
-        while len(self.closed) > 1000:
+        # 快照顺序不代表关闭先后。下一次快照前，保留上帧和随后最多一窗增量；
+        # 收到一整窗新关闭事件后，上帧才确定全部过期。首帧整批去重后再收缩。
+        capacity = CLOSED_WINDOW if first else 2 * CLOSED_WINDOW - 1
+        while len(self.closed) > capacity:
             self.closed.popitem(last=False)
         if first:
             for ident in self.live.keys() - seen:

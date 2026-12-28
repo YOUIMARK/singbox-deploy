@@ -59,20 +59,33 @@ sbd_config_stage_current() {
     cp -- "$source" "$target" || { _error "暂存配置失败: $source"; return 1; }
 }
 
+# 单个输入保留原始字节；配置中的 URL 以 JSON 传递，不能按换行拆开。
+sbd_https_urls() {
+    python3 -I -c '
+import json
+import sys
+from urllib.parse import urlsplit
+try:
+    urls = json.load(sys.stdin) if sys.argv[1] == "json" else [sys.stdin.read()]
+    for value in urls:
+        if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+            sys.exit(1)
+        u = urlsplit(value)
+        if u.scheme != "https" or not u.hostname or u.port == 0 or u.username is not None or u.password is not None:
+            sys.exit(1)
+except ValueError:
+    sys.exit(1)
+' "$@"
+}
+
 sbd_config_url_contract() {
-    local config="$1" urls url
-    urls=$(jq -r '[.route.rule_set[]? | select(.type=="remote") | .url | select(type=="string")] | .[]' "$config") ||
-        { _error '读取远端规则集 URL 失败'; return 1; }
-    while IFS= read -r url; do
-        [[ -z "$url" ]] || sbd_rule_url "$url" || return 1
-    done <<< "$urls"
-    urls=$(jq -r '[.certificate_providers[]? | select(.type=="acme") | .dns01_challenge.server_url | select(type=="string")] | .[]' "$config") ||
-        { _error '读取 ACME-DNS 服务地址失败'; return 1; }
-    while IFS= read -r url; do
-        if [[ -n "$url" ]]; then
-            sbd_tls_acme_url "$url" || { _error 'ACME-DNS 服务地址必须使用 HTTPS'; return 1; }
-        fi
-    done <<< "$urls"
+    local urls
+    # 核心将已有 ACME-DNS 配置的空 server_url 格式化为省略。新建时仍要求填写。
+    urls=$(jq -c '[(.route.rule_set[]? | select(.type=="remote") | .url),
+        (.certificate_providers[]? | select(.type=="acme") | .dns01_challenge.server_url | select(.!=null and .!=""))]' "$1") ||
+        { _error '读取远端规则集或 ACME-DNS 地址失败'; return 1; }
+    [[ "$urls" = '[]' ]] || sbd_https_urls json <<< "$urls" ||
+        { _error '远端规则集和 ACME-DNS 服务地址必须使用 HTTPS'; return 1; }
 }
 
 # 流水线：核心生成 Schema → Draft 2020-12 校验 → format → check；全部通过后才替换暂存配置。

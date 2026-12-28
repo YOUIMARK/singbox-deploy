@@ -311,6 +311,63 @@ def test_prepend_defaults_is_idempotent():
     assert_aligned(config, state, complete=False)
 
 
+def test_batch_tag_ownership():
+    # 每个 tag 有空闲、手工、托管三种状态。独立模型只认集合与顺序。
+    names = ("a", "b!", "c@cn")
+    for states in itertools.product(range(3), repeat=len(names)):
+        existing = [tag for tag, state in zip(names, states) if state]
+        owned = [tag for tag, state in zip(names, states) if state == 2]
+        for size in range(5):
+            for batch in itertools.product(names, repeat=size):
+                config, state = config_with_rules([]), registry()
+                values = policy.array(config, "rule_sets")
+                values.extend({"tag": tag} for tag in existing)
+                records = policy.records(state, "rule_sets")
+                records.extend(dict(id=tag, expected={"tag": tag}) for tag in owned)
+                entries = [dict(tag=tag, value=dict(type="remote", url="https://example.org/" + tag))
+                           for tag in batch]
+                valid = bool(batch) and not set(existing).intersection(batch) and len(set(batch)) == size
+                try:
+                    policy.edit_rule_sets(config, state, dict(action="add", entries=entries, cache="cache.db"))
+                except ValueError:
+                    assert not valid, (states, batch)
+                    continue
+                assert valid, (states, batch)
+                assert [v["tag"] for v in values] == existing + list(batch)
+                assert [r["id"] for r in records] == owned + list(batch)
+                assert config["experimental"]["cache_file"] == dict(enabled=True, path="cache.db")
+                assert all(v["http_client"] == {"version": 2} for v in values[len(existing):])
+                policy.align(config, state)
+                values.reverse()
+                for v in values:
+                    v["format"] = "binary"
+                policy.align(config, state, sync=True)
+                assert [r["expected"]["tag"] for r in records] == owned + list(batch)
+                policy.align(config, state)
+
+
+def test_resolve_restore():
+    # 0d57cc3：带参数的全局解析仍属原登记，条件解析不能被吞并。
+    defaults = [{"action": "sniff"}, {"action": "resolve"}, {"action": "reject", "ip_is_private": True}]
+    conditional = dict(action="resolve", domain_suffix=["example.org"])
+    for strategy, route_only in itertools.product(("prefer_ipv4", "prefer_ipv6"), (True, False, None)):
+        resolve = dict(action="resolve", strategy=strategy)
+        if route_only is not None:
+            resolve["route_only"] = route_only
+        for initial in itertools.permutations([resolve, conditional, rule("ordinary"), defaults[0]]):
+            config, state = config_with_rules(list(initial)), registry()
+            policy.reconcile(config, state)
+            before = {r["id"]: r["expected"] for r in policy.records(state, "route_rules")
+                      if r["expected"] != defaults[0]}
+            policy.prepend_defaults(config, state, defaults)
+            assert config["route"]["rules"] == [defaults[0], resolve, defaults[2]] + [
+                v for v in initial if v not in (resolve, defaults[0])]
+            assert {r["id"]: r["expected"] for r in policy.records(state, "route_rules")} == before
+            snapshot = copy.deepcopy((config, state))
+            policy.prepend_defaults(config, state, defaults)
+            assert snapshot == (config, state)
+
+
 def main():
     test_edit_sequences()
     test_reconcile_is_stable_and_keeps_identity()
@@ -318,7 +375,9 @@ def main():
     test_reconcile_duplicate_identity()
     test_reference_closure()
     test_prepend_defaults_is_idempotent()
-    print("policy-properties ok: 编辑序列, 重排幂等, 穷举重排, 重复规则身份, 引用闭包, 默认规则幂等")
+    test_batch_tag_ownership()
+    test_resolve_restore()
+    print("policy-properties ok: 批量归属, 全局解析恢复, 编辑序列, 重排幂等, 穷举重排, 重复规则身份, 引用闭包, 默认规则幂等")
     return 0
 
 

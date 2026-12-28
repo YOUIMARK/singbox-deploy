@@ -248,6 +248,40 @@ sbd_integer() {
     printf '%s\n' "$((10#$value))"
 }
 
+# 批量节点保留输入顺序并拒绝重复，规则多选按编号升序去重。解析完成前不输出。
+sbd_selection() {
+    local raw="$1" maximum="$2" mode="$3" token low high n
+    local -a tokens=() choices=()
+    local -A seen=()
+    [[ "$maximum" =~ ^[0-9]{1,9}$ && "$raw" != *$'\n'* && "$raw" != *$'\r'* ]] || return 1
+    raw="${raw//，/ }"; raw="${raw//、/ }"; raw="${raw//,/ }"; raw="${raw//；/ }"; raw="${raw//;/ }"
+    read -ra tokens <<< "$raw" || return 1
+    for token in "${tokens[@]}"; do
+        if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            low=$(sbd_integer "${BASH_REMATCH[1]}" 1 "$maximum") || return 1
+            high=$(sbd_integer "${BASH_REMATCH[2]}" 1 "$maximum") || return 1
+            (( low <= high )) || return 1
+        else
+            low=$(sbd_integer "$token" 1 "$maximum") || return 1
+            high=$low
+        fi
+        for ((n=low; n<=high; n++)); do
+            if [[ -n "${seen[$n]:-}" ]]; then
+                [[ "$mode" = sorted ]] || return 1
+                continue
+            fi
+            seen[$n]=1
+            choices+=("$n")
+        done
+    done
+    (( ${#choices[@]} > 0 )) || return 1
+    if [[ "$mode" = sorted ]]; then
+        printf '%s\n' "${choices[@]}" | sort -n
+    else
+        printf '%s\n' "${choices[@]}"
+    fi
+}
+
 sbd_read_required() {
     local label="$1"
     [[ "${SBD_UI_EOF:-false}" != true ]] || return 2

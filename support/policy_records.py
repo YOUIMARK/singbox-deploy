@@ -4,6 +4,7 @@
 import copy
 import ipaddress
 import json
+import re
 import secrets
 import sys
 from collections import OrderedDict, defaultdict
@@ -46,7 +47,7 @@ def locate(config, area, record, by_tag=None):
     return found[0]
 
 
-def align(config, registry):
+def align(config, registry, *, sync=False):
     for area in AREAS:
         owned = records(registry, area)
         by_tag = None
@@ -66,7 +67,9 @@ def align(config, registry):
                     raise ValueError("托管规则位置登记重复")
                 indexes.add(rec["index"])
             actual = locate(config, area, rec, by_tag)
-            if actual != rec["expected"]:
+            if sync:
+                rec["expected"] = copy.deepcopy(actual)
+            elif actual != rec["expected"]:
                 fields = sorted(
                     key
                     for key in set(actual) | set(rec["expected"])
@@ -161,11 +164,45 @@ def reconcile(config, registry):
     align(config, registry)
 
 
-def edit(config, registry, request):
+def edit_rule_sets(config, registry, request):
+    """只在内存里逐项登记。整批成功后，调用方才写暂存文件并校验配置。"""
+    entries, action = request["entries"], request["action"]
+    if not isinstance(entries, list) or not entries or action not in ("add", "replace", "delete"):
+        raise ValueError("规则集请求无效")
+    occupied = None
+    if action == "add":
+        occupied = {tag for item in array(config, "rule_sets") for tag in tags(item.get("tag"))}
+        occupied.update(rec["id"] for rec in records(registry, "rule_sets"))
+    for entry in entries:
+        tag, value = entry["tag"], entry["value"].copy()
+        if (not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.@!-]{0,63}", tag)
+                or value.get("tag") not in (None, tag)):
+            raise ValueError("规则集标识无效或与原生 tag 不一致")
+        value["tag"] = tag
+        kind = value.get("type", "inline")
+        directory, origin = "", {}
+        if kind == "local":
+            directory, origin = entry["directory"], entry["origin"]
+        elif kind == "remote":
+            # URL 由提交前的统一 HTTPS 检查校验，保留已有的缓存与 HTTP client。
+            if value.get("http_client") is None:
+                value["http_client"] = {"version": 2}
+            if config.get("experimental") is None:
+                config["experimental"] = {}
+            if config["experimental"].get("cache_file") is None:
+                config["experimental"]["cache_file"] = {"enabled": True, "path": request["cache"]}
+        elif kind != "inline":
+            raise ValueError("规则集类型只能是 local/remote/inline")
+        edit(config, registry, dict(area="rule_sets", action=action, id=tag, value=value,
+                                    directory=directory, origin=origin), occupied=occupied)
+
+
+def edit(config, registry, request, *, occupied=None):
     area, action = request["area"], request["action"]
     values, owned = array(config, area), records(registry, area)
     ident = request.get("id")
-    matches = [r for r in owned if r["id"] == ident]
+    # 批量添加传入配置和登记的并集，避免每次重扫已添加的项。
+    matches = [] if occupied is not None else [r for r in owned if r["id"] == ident]
     rec = matches[0] if len(matches) == 1 else None
     if action == "add":
         if matches:
@@ -181,8 +218,11 @@ def edit(config, registry, request):
             values.insert(index, request["value"])
             rec["index"] = index
         else:
-            if any(v.get("tag") == ident or ident in tags(v.get("tag")) for v in values):
+            if occupied is None:
+                occupied = {tag for item in values for tag in tags(item.get("tag"))}
+            if ident in occupied:
                 raise ValueError("标识已被配置占用；不会自动接管")
+            occupied.add(ident)
             values.append(request["value"])
         owned.append(rec)
     elif action == "delete_group":
@@ -539,14 +579,14 @@ def main():
             return 0
         if command == "edit":
             edit(config, registry, json.loads(request_data()))
+        elif command == "rule-sets":
+            edit_rule_sets(config, registry, json.loads(request_data()))
         elif command == "reset":
             reset(config, registry, sys.argv[3])
         elif command == "reconcile":
             reconcile(config, registry)
         elif command == "sync":
-            for area in AREAS:
-                for rec in records(registry, area):
-                    rec["expected"] = copy.deepcopy(locate(config, area, rec))
+            align(config, registry, sync=True)
         else:
             raise ValueError("未知策略记录操作")
         print(json.dumps({"config": config, "registry": registry}, ensure_ascii=False))

@@ -51,18 +51,7 @@ sbd_tls_pin() (
 )
 
 sbd_tls_acme_url() {
-    printf '%s' "$1" | python3 -I -c '
-import sys
-from urllib.parse import urlsplit
-value = sys.stdin.read()
-try:
-    u = urlsplit(value)
-except ValueError:
-    raise SystemExit(1)
-if (u.scheme != "https" or not u.hostname or u.username is not None
-        or u.password is not None or any(c.isspace() for c in value)):
-    raise SystemExit(1)
-'
+    printf '%s' "$1" | sbd_https_urls single
 }
 
 sbd_tls_provider_add() {

@@ -11,6 +11,43 @@ url_validation() {
     export PYTHONOPTIMIZE=1
     t_run 1 sbd_rule_url 'https://example.com:0/geosite-cn.srs'
 }
+batch_rollback() {
+    local entries bad
+    t_policy_seed
+    t_entry_save
+    entries=$(jq -cn --arg file "$ROOT/tests/fixtures/rule-set-domains.json" '
+        [{tag:"local-set",value:{type:"local",path:$file}},
+         {tag:"remote-set",value:{type:"remote",url:"https://example.org/ok.srs",format:"binary"}}]') || exit 1
+    for bad in '.[1].tag="local-set"' '.[1].value.tag="other"' '.[1].value.tag=false' \
+        '.[1].value.url="https://a.invalid/\nhttps://b.invalid/"'; do
+        t_run 1 sbd_apply sbd_rule_sets_add "$(jq -c "$bad" <<< "$entries")"
+        t_entry_unchanged
+        if [[ -d "$SBD_ASSET_DIR/rule-sets" ]]; then
+            t_assert '批次失败回收已编译材料' test -z "$(find "$SBD_ASSET_DIR/rule-sets" -mindepth 1 -type d)"
+        fi
+    done
+    t_run 0 sbd_apply sbd_rule_sets_add "$entries"
+    t_assert '本地和远端规则集共用提交顺序' jq -e '
+        [.policy.rule_sets[].id]==["local-set","remote-set"] and
+        (.policy.rule_sets[0].directory | length>0) and .policy.rule_sets[1].directory==""' "$SBD_REGISTRY"
+    t_run 0 sbd_apply sbd_policy_begin
+}
+remote_compat() {
+    local value='{"type":"remote","tag":null,"url":"https://example.org/a.srs","format":"binary"}'
+    t_policy_seed
+    jq '.experimental=null' "$SBD_CONFIG" > "$CASE_TMP/input" && cp "$CASE_TMP/input" "$SBD_CONFIG" || exit 1
+    t_run 0 sbd_apply sbd_rule_set add custom "$value"
+    t_assert '空 tag 沿用请求标识，空 experimental 补齐默认缓存' jq -e '
+        .route.rule_set[0].tag=="custom" and .experimental.cache_file.enabled==true' "$SBD_CONFIG"
+    jq '.experimental.cache_file={enabled:false,path:"manual.db"}' "$SBD_CONFIG" > "$CASE_TMP/input" &&
+        cp "$CASE_TMP/input" "$SBD_CONFIG" || exit 1
+    value=$(jq -c '.http_client={version:1} | .url="https://example.org/b.srs"' <<< "$value") || exit 1
+    t_run 0 sbd_apply sbd_rule_set replace custom "$value"
+    t_assert '替换保留显式 HTTP client 和停用的自定义缓存' jq -e '
+        .route.rule_set[0].http_client.version==1 and .route.rule_set[0].url=="https://example.org/b.srs" and
+        .experimental.cache_file.path=="manual.db" and .experimental.cache_file.enabled!=true' "$SBD_CONFIG"
+    t_run 0 sbd_apply sbd_policy_begin
+}
 local_contract() {
     t_policy_seed
     t_policy_local
@@ -266,6 +303,8 @@ defaults_restore() {
     t_assert '补齐后仍可按登记删除自定义规则' jq -e '
         (.route.rules|length)==5 and ((.policy.route_rules // [])|length)==0' "$SBD_CONFIG"
 }
+t_case '混合规则集的末项冲突或非法 URL 必须回滚整批及材料' batch_rollback
+t_case '远端规则集兼容空字段并保留显式设置' remote_compat
 t_case '规则集 URL 校验不依赖 assert' url_validation
 t_case '本地源版本 1 经核心编译和原生配置校验' local_contract
 t_case '版本 5 IP 规则编译后作为 SRS 导入' binary_contract

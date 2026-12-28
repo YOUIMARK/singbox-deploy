@@ -177,6 +177,17 @@ def test_ss_password_roundtrip():
         assert result[0] == tag, (index, tag, result[0])
 
 
+def test_socks_delimiter():
+    rng = random.Random(6380363)
+    for _ in range(256):
+        suffix = "".join(rng.choices("ab09:/@+%?#中文", k=rng.randint(1, 32)))
+        user, password = "u:" + suffix, "p:" + suffix
+        for auth, expected in ((quote(user, safe=""), None),
+                               (quote(user, safe="") + ":" + quote(password, safe=""), password)):
+            _, outbound, _ = must_parse(f"socks5://{auth}@example.org:1080", "SOCKS 字段分隔")
+            assert outbound["username"] == user and outbound.get("password") == expected
+
+
 def test_hysteria2_port_ranges():
     rng = random.Random(20261205)
     for _ in range(120):
@@ -254,11 +265,12 @@ def main():
     test_tls_fields_are_not_silently_dropped()
     test_vmess_legacy_alias_consistency()
     test_ss_password_roundtrip()
+    test_socks_delimiter()
     test_hysteria2_port_ranges()
     test_query_order_is_stable()
     test_mutations_only_fail_as_link_errors()
     print(
-        "link-properties ok: alterId, TLS 无损, 旧版别名, SS 密码, Hy2 端口, 查询顺序, 变异"
+        "link-properties ok: alterId, TLS 无损, 旧版别名, SS 密码, SOCKS 分隔, Hy2 端口, 查询顺序, 变异"
     )
     return 0
 

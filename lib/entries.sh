@@ -1280,38 +1280,8 @@ sbd_entry_hy2_actions() {
 }
 
 # 批量创建只生成本机入站。分享链接仍走首页 [5] 添加出口，不在这里解析。
-sbd_entry_batch_tokens() {
-    local raw="$1" token
-    local -a tokens=()
-    raw="${raw//，/ }"; raw="${raw//、/ }"; raw="${raw//,/ }"; raw="${raw//；/ }"; raw="${raw//;/ }"
-    read -ra tokens <<< "$raw" || true
-    for token in "${tokens[@]}"; do printf '%s\n' "$token"; done
-}
-
 sbd_entry_batch_choices() {
-    local raw="$1" maximum="$2" token low high n
-    local -a choices=()
-    local -A seen=()
-    while IFS= read -r token; do
-        [[ -n "$token" ]] || continue
-        if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-            low=$(sbd_integer "${BASH_REMATCH[1]}" 1 "$maximum") || return 1
-            high=$(sbd_integer "${BASH_REMATCH[2]}" 1 "$maximum") || return 1
-            (( low <= high )) || return 1
-            for ((n=low; n<=high; n++)); do
-                [[ -z "${seen[$n]:-}" ]] || return 1
-                seen[$n]=1
-                choices+=("$n")
-            done
-        else
-            n=$(sbd_integer "$token" 1 "$maximum") || return 1
-            [[ -z "${seen[$n]:-}" ]] || return 1
-            seen[$n]=1
-            choices+=("$n")
-        fi
-    done < <(sbd_entry_batch_tokens "$raw")
-    ((${#choices[@]} > 0)) || return 1
-    printf '%s\n' "${choices[@]}"
+    sbd_selection "$1" "$2" strict
 }
 
 sbd_entry_batch_profiles() {

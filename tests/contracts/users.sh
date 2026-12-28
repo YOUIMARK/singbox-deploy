@@ -190,6 +190,28 @@ replay = closed(1003, boundary) + shared + b"\x10\x01"
 for _ in range(2):
     m.events(replay, True)
     assert len(m.closed) == 1000 and m.totals["owner"] == [90180, 10020]
+
+# 首帧顺序未知。按实际关闭顺序推进窗口，实时关闭后回放不能再累计。
+from random import Random
+rng = Random(20261226)
+ids = list(range(3, 1002)) + [1003]
+for seq in range(1004, 1020):
+    m.events(closed(seq, boundary), False)
+    ids = ids[1:] + [seq]
+    shuffled = ids.copy()
+    for _ in range(2):
+        rng.shuffle(shuffled)
+        m.events(b"".join(closed(i, boundary) for i in shuffled) + b"\x10\x01", True)
+        assert len(m.closed) == 1000 and m.totals["owner"] == [90*(seq-1), 10*(seq-1)]
+
+# 连续关闭超过一窗仍有界，持久化后重启也不能漏掉最后一窗。
+m.events(b"".join(closed(i, boundary) for i in range(1020, 3020)), False)
+assert len(m.closed) < 2000 and m.save()
+m = Meter(directory)
+m.configure(reg)
+before = list(m.totals["owner"])
+m.events(b"".join(closed(i, boundary) for i in range(3019, 2019, -1)) + b"\x10\x01", True)
+assert len(m.closed) == 1000 and m.totals["owner"] == before
 PY
 }
 

@@ -58,17 +58,7 @@ sbd_policy_rule() {
 }
 
 sbd_rule_url() {
-    python3 -I - "$1" <<'PY' || { _error '规则集 URL 必须使用 HTTPS'; return 1; }
-import sys
-from urllib.parse import urlsplit
-try:
-    u = urlsplit(sys.argv[1])
-    valid = u.scheme == "https" and bool(u.hostname) and u.port != 0 and u.username is None and u.password is None
-except ValueError:
-    raise SystemExit(1)
-if not valid:
-    raise SystemExit(1)
-PY
+    printf '%s' "$1" | sbd_https_urls single || { _error '规则集 URL 必须使用 HTTPS'; return 1; }
 }
 
 sbd_rule_extension() {
@@ -128,45 +118,24 @@ sbd_rule_material() {
     SBD_RULE_DIRECTORY="$directory"
 }
 
-# 构造单条规则集变更：校验来源、补显式 HTTP client 与核心缓存；结果放在 SBD_RULE_REQUEST/SBD_RULE_OLD。
-sbd_rule_set_prepare() {
-    local stage="$1" action="$2" tag="$3" value="${4:-}" origin="${5:-}" content directory='' old='' type format
-    SBD_RULE_OLD=''
-    if [[ "$action" != add ]]; then
-        old=$(jq -er --arg tag "$tag" '.policy.rule_sets[]? | select(.id==$tag) | .directory // ""' "$stage/registry.json") || { _error '此规则集未托管'; return 1; }
-    fi
-    if [[ "$action" = update ]]; then
-        origin=$(jq -ce --arg tag "$tag" '.policy.rule_sets[] | select(.id==$tag) | .origin' "$stage/registry.json") || { _error '没有可重新读取的本地来源'; return 1; }
-        value=$(jq -ce --arg tag "$tag" '.route.rule_set[] | select(.tag==$tag and .type=="local")' "$stage/config.json") || { _error 'remote 更新交核心 update_interval，不模拟立即刷新'; return 1; }
-        action=replace
-    fi
-    if [[ "$action" = add || "$action" = replace ]]; then
-        jq -e --arg tag "$tag" '(.tag // $tag)==$tag' <<< "$value" >/dev/null || { _error '修改规则集时须保留原生 tag'; return 1; }
-        type=$(jq -er '.type // "inline"' <<< "$value") || { _error '缺少规则集类型'; return 1; }
-        case "$type" in
-            local)
-                if [[ -z "$origin" ]]; then
-                    format=$(jq -r '.format // (if (.path|endswith(".srs")) then "binary" else "source" end)' <<< "$value") || return 1
-                    origin=$(jq -c --arg format "$format" '{kind:"file",value:.path,format:$format}' <<< "$value") || return 1
-                fi
-                sbd_rule_material "$stage" "$origin" || return 1; directory="$SBD_RULE_DIRECTORY"
-                value=$(jq --arg tag "$tag" --arg path "$directory/rules.srs" '. + {tag:$tag,format:"binary",path:$path}' <<< "$value") || return 1 ;;
-            remote)
-                sbd_rule_url "$(jq -r '.url' <<< "$value")" || return 1
-                # 不下载种子、不声明远端已验证；显式 http_client 避免依赖隐式旧默认。
-                value=$(jq --arg tag "$tag" '. + {tag:$tag} | .http_client //= {version:2}' <<< "$value") || return 1
-                content=$(jq --arg path "$SBD_ASSET_DIR/cache.db" 'if .experimental.cache_file==null then .experimental.cache_file={enabled:true,path:$path} else . end' "$stage/config.json") || return 1
-                sbd_record_write "$stage/config.json" "$content" || return 1
-                origin='{}' ;;
-            inline) value=$(jq --arg tag "$tag" '. + {tag:$tag}' <<< "$value") || return 1; origin='{}' ;;
-            *) _error '规则集类型只能是 local/remote/inline'; return 1 ;;
-        esac
-    elif [[ "$action" = delete ]]; then value='{}'; origin='{}'
-    else _error '未知规则集操作'; return 1; fi
-    [[ -n "$origin" ]] || origin='{}'
-    SBD_RULE_REQUEST=$(jq -n --arg action "$action" --arg id "$tag" --argjson value "$value" --arg directory "$directory" --argjson origin "$origin" \
-        '{area:"rule_sets",action:$action,id:$id,value:$value,directory:$directory,origin:$origin}') || return 1
-    SBD_RULE_OLD="$old"
+# 仅本地规则集需要逐个编译材料，其他请求和登记一起批量处理。
+sbd_rule_sets_change() {
+    local stage="$1" action="$2" entries="$3" indexes i origin request
+    indexes=$(jq -ser 'select(length==1) | .[0] | select(type=="array" and length>0) |
+        select(all(.[]; (.value|type=="object") and (.value.tag==null or .value.tag==.tag))) |
+        [to_entries[] | select(.value.value.type=="local") | .key] | join(" ")' <<< "$entries") ||
+        { _error '规则集请求为空、定义无效或原生 tag 不一致'; return 1; }
+    for i in $indexes; do
+        sbd_rule_set_tag "$(jq -er --argjson i "$i" '.[$i].tag' <<< "$entries")" || return 1
+        origin=$(jq -ce --argjson i "$i" '.[$i] | .origin // (.value |
+            {kind:"file",value:.path,format:(.format // (if (.path|endswith(".srs")) then "binary" else "source" end))})' <<< "$entries") || return 1
+        sbd_rule_material "$stage" "$origin" || return 1
+        entries=$(jq -c --argjson i "$i" --argjson origin "$origin" --arg dir "$SBD_RULE_DIRECTORY" '
+            .[$i] |= (.origin=$origin | .directory=$dir | .value += {format:"binary",path:($dir+"/rules.srs")})' <<< "$entries") || return 1
+    done
+    request=$(jq -ce --arg action "$action" --arg cache "$SBD_ASSET_DIR/cache.db" '
+        {action:$action,cache:$cache,entries:.}' <<< "$entries") || return 1
+    sbd_policy_bundle "$stage" rule-sets "$request"
 }
 
 sbd_rule_set_tag_valid() {
@@ -181,30 +150,32 @@ sbd_rule_set_tag() {
 }
 
 sbd_rule_set() {
-    local stage="$1" action="$2" tag="$3" value="${4:-}" origin="${5:-}"
+    local stage="$1" action="$2" tag="$3" value="${4:-}" origin="${5:-}" old='' entries
     sbd_rule_set_tag "$tag" || return 1
     sbd_policy_begin "$stage" || return 1
-    sbd_rule_set_prepare "$stage" "$action" "$tag" "$value" "$origin" || return 1
-    sbd_policy_bundle "$stage" edit "$SBD_RULE_REQUEST" || return 1
-    [[ -z "$SBD_RULE_OLD" ]] || sbd_material_note retired_materials "$SBD_RULE_OLD" || return 1
+    if [[ "$action" != add ]]; then
+        old=$(jq -er --arg tag "$tag" '.policy.rule_sets[]? | select(.id==$tag) | .directory // ""' "$stage/registry.json") || { _error '此规则集未托管'; return 1; }
+    fi
+    case "$action" in
+        update)
+            origin=$(jq -ce --arg tag "$tag" '.policy.rule_sets[] | select(.id==$tag) | .origin' "$stage/registry.json") || { _error '没有可重新读取的本地来源'; return 1; }
+            value=$(jq -ce --arg tag "$tag" '.route.rule_set[] | select(.tag==$tag and .type=="local")' "$stage/config.json") || { _error 'remote 更新交核心 update_interval，不模拟立即刷新'; return 1; }
+            action=replace ;;
+        delete) value='{}'; origin=null ;;
+        add|replace) ;;
+        *) _error '未知规则集操作'; return 1 ;;
+    esac
+    entries=$(jq -cn --arg tag "$tag" --argjson value "$value" --argjson origin "${origin:-null}" '
+        [{tag:$tag,value:$value,origin:$origin}]') || return 1
+    sbd_rule_sets_change "$stage" "$action" "$entries" || return 1
+    [[ -z "$old" ]] || sbd_material_note retired_materials "$old" || return 1
     sbd_policy_finish "$stage"
 }
 
-# 一次事务添加多条规则集：每条仍走同一构造与登记路径，最后统一校验、格式化并只重启一次。
 sbd_rule_sets_add() {
-    local stage="$1" entries="$2" count i tag value origin
-    count=$(jq -er 'length' <<< "$entries") || { _error '规则集请求不是数组'; return 1; }
-    (( count > 0 )) || { _error '没有选择规则集'; return 1; }
-    sbd_policy_begin "$stage" || return 1
-    for ((i=0; i<count; i++)); do
-        tag=$(jq -er --argjson i "$i" '.[$i].tag' <<< "$entries") || return 1
-        sbd_rule_set_tag "$tag" || return 1
-        value=$(jq -ce --argjson i "$i" '.[$i].value' <<< "$entries") || { _error '规则集定义不是 JSON'; return 1; }
-        origin=$(jq -ce --argjson i "$i" '.[$i].origin // {}' <<< "$entries") || { _error '规则集来源不是 JSON'; return 1; }
-        sbd_rule_set_prepare "$stage" add "$tag" "$value" "$origin" || return 1
-        sbd_policy_bundle "$stage" edit "$SBD_RULE_REQUEST" || return 1
-    done
-    sbd_policy_finish "$stage"
+    sbd_policy_begin "$1" || return 1
+    sbd_rule_sets_change "$1" add "$2" || return 1
+    sbd_policy_finish "$1"
 }
 
 sbd_rule_catalog() {
@@ -224,72 +195,55 @@ sbd_rule_catalog() {
 JSON
 }
 
-sbd_rule_catalog_lookup() {
-    local name="$1" catalog
+# 名称、目录别名和长名称摘要在一次遍历中处理，保留第一次出现的顺序。
+sbd_rule_preset_entries() {
+    local catalog entries
     catalog=$(sbd_rule_catalog) || return 1
-    jq -ce --arg name "$name" 'first(.[] | select(.tag == $name or .tag == ("geosite-" + $name))) // empty' <<< "$catalog"
-}
+    entries=$(python3 -I -S - "${2:-geosite}" "$catalog" "$1" <<'PY'
+import hashlib
+import json
+import re
+import sys
 
-sbd_rule_geosite_url() {
-    printf 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/%s.srs\n' "$1"
-}
-
-sbd_rule_geosite_tag() {
-    local name="$1" slug digest
-    [[ "$name" =~ ^[A-Za-z0-9_@.!-]+$ ]] || {
-        _error 'geosite 名称只能包含字母、数字、下划线、@、点、感叹号和横线'
-        return 1
-    }
-    slug="$name"
-    if (( ${#slug} > 55 )); then
-        digest=$(printf '%s' "$name" | openssl dgst -sha256 -r | cut -c1-12) || return 1
-        slug="${slug:0:43}-$digest"
-    fi
-    printf 'geosite-%s\n' "$slug"
-}
-
-sbd_rule_geoip_url() {
-    printf 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/%s.srs\n' "$1"
-}
-
-sbd_rule_geoip_tag() {
-    local name="$1" slug digest
-    [[ "$name" =~ ^[A-Za-z0-9_@.!-]+$ ]] || {
-        _error 'geoip 名称只能包含字母、数字、下划线、@、点、感叹号和横线'
-        return 1
-    }
-    slug="$name"
-    if (( ${#slug} > 55 )); then
-        digest=$(printf '%s' "$name" | openssl dgst -sha256 -r | cut -c1-12) || return 1
-        slug="${slug:0:43}-$digest"
-    fi
-    printf 'geoip-%s\n' "$slug"
+kind, catalog, raw = sys.argv[1:]
+if kind not in ("geosite", "geoip"):
+    sys.exit("未知规则集类型")
+aliases = {item["tag"]: item["url"] for item in json.loads(catalog)}
+entries = {}
+for token in re.split(r"[\s,，、;；]+", raw):
+    if not token:
+        continue
+    if not token.isascii():
+        sys.exit("预设名称只能使用 ASCII 字符")
+    name = token.lower()
+    if name.startswith(kind + ":"):
+        name = name[len(kind) + 1:]
+    if not re.fullmatch(r"[a-z0-9_@.!-]+", name):
+        sys.exit("无效的预设名称")
+    tag = kind + "-" + name
+    if kind == "geosite" and name in aliases:
+        tag = name
+    if kind == "geosite" and tag in aliases:
+        url = aliases[tag]
+    else:
+        if len(name) > 55:
+            tag = kind + "-" + name[:43] + "-" + hashlib.sha256(name.encode()).hexdigest()[:12]
+        url = f"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/{kind}/{name}.srs"
+    if tag in entries and entries[tag]["value"]["url"] != url:
+        sys.exit("不同预设名称生成了相同标识")
+    value = dict(type="remote", tag=tag, format="binary", url=url, update_interval="1d")
+    entries[tag] = dict(tag=tag, value=value, origin={})
+if not entries:
+    sys.exit("没有输入预设名称")
+print(json.dumps(list(entries.values()), separators=(",", ":")))
+PY
+    ) || return 1
+    SBD_SET_ENTRIES="$entries"
 }
 
 # 解析多选编号：逗号/顿号/空白分隔，支持 3-5 区间；去重后按编号升序逐行输出。
 sbd_rule_selection() {
-    local raw="$1" count="$2" token low high n i out=''
-    local -a tokens=()
-    local -A chosen=()
-    [[ "$count" =~ ^[0-9]{1,9}$ ]] || return 1
-    raw="${raw//，/ }"; raw="${raw//、/ }"; raw="${raw//,/ }"; raw="${raw//；/ }"; raw="${raw//;/ }"
-    read -ra tokens <<< "$raw" || true
-    for token in "${tokens[@]}"; do
-        if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-            low=$(sbd_integer "${BASH_REMATCH[1]}" 1 "$count") || return 1
-            high=$(sbd_integer "${BASH_REMATCH[2]}" 1 "$count") || return 1
-            (( low <= high )) || return 1
-            for ((n=low; n<=high; n++)); do chosen[$n]=1; done
-        else
-            n=$(sbd_integer "$token" 1 "$count") || return 1
-            chosen[$n]=1
-        fi
-    done
-    (( ${#chosen[@]} > 0 )) || return 1
-    for ((i=1; i<=count; i++)); do
-        [[ -z "${chosen[$i]:-}" ]] || out+="$i"$'\n'
-    done
-    printf '%s' "$out"
+    sbd_selection "$1" "$2" sorted
 }
 
 # 读取可多选的编号，非法输入重问；结果写入 SBD_REPLY（升序、去重、每行一个）。
@@ -303,38 +257,6 @@ sbd_read_selection() {
         fi
         _error "请输入 1 到 $count 的编号；可多选，用逗号或空格分隔，也支持 1-3 这样的范围"
     done
-}
-
-sbd_rule_preset_entries() {
-    local raw="$1" kind="${2:-geosite}" item name tag url entry entries='[]'
-    local -a names=()
-    raw="${raw//，/ }"; raw="${raw//、/ }"; raw="${raw//,/ }"; raw="${raw//；/ }"; raw="${raw//;/ }"
-    read -ra names <<< "$raw" || true
-    for item in "${names[@]}"; do
-        item=$(printf '%s' "$item" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || return 1
-        [[ -n "$item" ]] || continue
-        name=$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]') || return 1
-        if [[ "$kind" = geoip ]]; then
-            name=${name#geoip:}
-            tag=$(sbd_rule_geoip_tag "$name") || return 1
-            url=$(sbd_rule_geoip_url "$name") || return 1
-        else
-            name=${name#geosite:}
-            if entry=$(sbd_rule_catalog_lookup "$name"); then
-                tag=$(jq -r '.tag' <<< "$entry") || return 1
-                url=$(jq -r '.url' <<< "$entry") || return 1
-            else
-                tag=$(sbd_rule_geosite_tag "$name") || return 1
-                url=$(sbd_rule_geosite_url "$name") || return 1
-            fi
-        fi
-        entries=$(jq --arg tag "$tag" --arg url "$url" '
-            . + [{tag:$tag,value:{type:"remote",tag:$tag,format:"binary",url:$url,update_interval:"1d"},origin:{}}]
-            | reduce .[] as $entry ([]; if any(.[]; .tag == $entry.tag) then . else . + [$entry] end)
-        ' <<< "$entries") || return 1
-    done
-    jq -e 'length>0' <<< "$entries" >/dev/null || { _error '没有输入预设名称'; return 1; }
-    SBD_SET_ENTRIES="$entries"
 }
 
 sbd_rule_set_prompt() {
@@ -360,7 +282,7 @@ sbd_rule_set_prompt() {
             return 0 ;;
         2)
             while true; do
-                sbd_read_required '规则集链接（http/https）' || return $?
+                sbd_read_required '规则集链接（HTTPS）' || return $?
                 url="$SBD_REPLY"
                 sbd_rule_url "$url" && break
             done ;;
