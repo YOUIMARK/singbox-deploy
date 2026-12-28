@@ -91,9 +91,9 @@ def build(root, mode, command_path="", lock_path=""):
             path = parts / name
             if path.is_file():
                 files.add(str(path))
-        for p in (root / "exports").iterdir():
-            if p.name in ("links.txt", "schema.json") or any(p.name == n["id"] + suffix for n in registry.get("nodes", []) for suffix in (".json", ".txt")):
-                files.add(str(p))
+        exports = {n["id"] + suffix for n in registry.get("nodes", []) for suffix in (".json", ".txt")}
+        exports.update(("links.txt", "schema.json"))
+        files.update(str(p) for p in (root / "exports").iterdir() if p.name in exports)
         # 第一代布局把托管材料写在 data/ 下；迁移后这些路径仍被运行配置引用，卸载时同样属于自有数据。
         cert_dirs = (root / "certs", root / "data/certificates")
         ruleset_dirs = (root / "assets/rule-sets", root / "data/rule-sets")
@@ -172,17 +172,19 @@ def mark_uninstalled(path):
         raise
 
 
-def acquire_lock(path, root):
-    """独立重试时取得部署写锁；锁不存在返回 None，被占用则保留清单并报错。"""
+def acquire_lock(path, root, inherited=None):
+    """首次沿用父进程的锁描述符，独立重试时重新打开同一把锁。"""
     if path.is_symlink():
-        return None
+        raise ValueError("写锁路径是链接")
     path = path.resolve()
     if (root / "run").resolve() not in path.parents:
-        return None
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except FileNotFoundError:
-        return None
+        raise ValueError("写锁不在部署的 run 目录内")
+    if inherited is None:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    else:
+        fd = int(inherited)
+        if not os.path.samestat(os.fstat(fd), path.stat()):
+            raise ValueError("继承的写锁与部署清单不一致")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:
@@ -192,7 +194,7 @@ def acquire_lock(path, root):
 
 
 def finish(root, plan, plan_path, helper_path, lock_path):
-    """文件清理成功后的完整收尾；只在独立重试时执行，锁内路径由外层脚本收尾。"""
+    """写锁内统一收尾。状态、入口和重试资料处理完成后才能移除锁文件。"""
     root = root.resolve()
     if root == Path("/"):
         raise ValueError("部署根不能是文件系统根")
@@ -213,8 +215,7 @@ def finish(root, plan, plan_path, helper_path, lock_path):
     ):
         if path.parent.resolve() == parent.resolve() and path.name == name:
             remove_file(path)
-    if lock_path is not None:
-        remove_file(lock_path)
+    remove_file(lock_path)
     for path in (root / "run", root / "work"):
         try:
             path.rmdir()
@@ -240,6 +241,8 @@ def main():
         else:
             plan = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
             root = Path(plan["root"]).resolve()
+            if plan.get("ready") is not True:
+                raise ValueError("卸载尚未确认服务停止，保留现场")
             targets = []
             for group in ("trees", "files"):
                 for name in plan[group]:
@@ -247,12 +250,8 @@ def main():
                     if not p.resolve().is_relative_to(root) or p.resolve() == root or p.is_symlink():
                         raise ValueError("删除目标越界或是未知链接，保留现场")
                     targets.append((group, p))
-            defer_finish = "--defer-finish" in sys.argv[3:]
-            lock = None
-            lock_fd = None
-            if not defer_finish:
-                lock = Path(plan.get("lock") or root / "run" / "singbox-deploy.lock")
-                lock_fd = acquire_lock(lock, root)
+            lock = Path(plan.get("lock") or root / "run" / "singbox-deploy.lock")
+            lock_fd = acquire_lock(lock, root, *sys.argv[3:])
             try:
                 for group, p in targets:
                     if group == "trees":
@@ -267,12 +266,9 @@ def main():
                             Path(base).rmdir()
                         except OSError:
                             pass
-                if defer_finish:
-                    return 0
-                finish(root, plan, Path(sys.argv[2]), Path(__file__), lock if lock_fd is not None else None)
+                finish(root, plan, Path(sys.argv[2]), Path(__file__), lock)
             finally:
-                if lock_fd is not None:
-                    os.close(lock_fd)
+                os.close(lock_fd)
         return 0
     except Exception as error:
         detail = str(error)

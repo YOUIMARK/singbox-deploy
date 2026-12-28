@@ -1,5 +1,7 @@
 # singbox-deploy
 
+项目结构和事务恢复流程见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
 ## 📥 安装
 
 ```bash

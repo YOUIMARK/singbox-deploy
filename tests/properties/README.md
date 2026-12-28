@@ -5,6 +5,8 @@
 
 ## 已固化的不变量
 
+本轮事务属性覆盖每个发布资源被中断后的重复恢复、损坏日志在第一次写入前拒绝、材料路径的换行和类型边界，以及卸载 helper 在服务停止确认前拒绝清理。对应案例位于 tests/contracts/apply.sh、tests/contracts/records.sh 和 tests/alignment/uninstall.sh。
+
 | 历史修复 | 不变量 |
 | --- | --- |
 | `5431b74` | VMess `alterId` 非零必须拒绝；WS early data 不能静默降级 |
@@ -26,6 +28,8 @@
 
 运行以下命令检查 Python 属性。
 
+仓库共有 93 个历史 fix 提交。这里按可观察行为归并测试，保留可以复现的输入和状态不变量。没有把每个提交标题机械复制成一个测试，也没有把属性测试写成整个项目的形式化证明。
+
 ```bash
 python3 -I tests/properties/link_invariants.py
 python3 -I tests/properties/policy_invariants.py
@@ -37,7 +41,7 @@ python3 -I tests/properties/policy_invariants.py
 
 ## 可选的形式化检查
 
-安装 Z3 后运行 `z3 tests/properties/invariants.smt2`。三个查询都应返回 `unsat`。默认测试无需 Z3。
+当前文件的四个查询都应返回 unsat。默认测试无需 Z3。
 
 - 对每个 tag，初始占用索引等于配置与登记的并集，且登记项都在配置中。模型检查任意一次添加后上述关系保持成立，旧 tag 不会被接管，同一 tag 不会再次获准添加。由归纳可推广到任意有限批次。实际写盘、材料回收和进程中断不在模型内。
 - 对同一账期、同一连接、单方向从零开始的绝对计数，累计等于历史最大值时，只补正差且保留较大游标，累计仍等于历史最大值。相同读数重放增量为零。该结论不覆盖增量帧、账期切换或游标淘汰。

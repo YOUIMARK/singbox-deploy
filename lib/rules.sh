@@ -260,7 +260,7 @@ sbd_read_selection() {
 }
 
 sbd_rule_set_prompt() {
-    local pick source tag url path format base default origin value catalog count i
+    local pick source tag url path format base default origin value catalog count titles
     sbd_ui_options '[1] 常用规则集（预设目录）' '[2] 自定义链接' '[3] 本地文件' '[4] geosite 预设名称' '[5] geoip 预设名称'
     sbd_read_integer '规则集来源' 1 5 || return $?
     pick="$SBD_REPLY"
@@ -269,9 +269,8 @@ sbd_rule_set_prompt() {
         1)
             catalog=$(sbd_rule_catalog) || return 1
             count=$(jq 'length' <<< "$catalog") || return 1
-            for ((i=0; i<count; i++)); do
-                sbd_ui_rows "[$((i+1))] $(jq -r --argjson i "$i" '.[$i].title' <<< "$catalog")" || return 1
-            done
+            titles=$(jq -c 'map(.title)' <<< "$catalog") || return 1
+            sbd_ui_numbered "$titles" || return 1
             sbd_read_selection '选择预设规则集（可多选：1,3 或 1-3）' "$count" || return $?
             # 编号已去重升序，按编号顺序展开为 entries，交给一次事务写入。
             SBD_SET_ENTRIES=$(jq -Rsc --argjson catalog "$catalog" '
@@ -450,24 +449,22 @@ print(json.dumps(match, separators=(",", ":")))
 PY
 }
 
-sbd_route_rule_set_prompt() {
-    local config="$1" values count raw i tags
-    values=$(sbd_route_rule_set_values "$config") || return 1
+sbd_route_tags_prompt() {
+    local key="$1" values="$2" label="$3" count
     count=$(jq 'length' <<< "$values") || return 1
-    (( count > 0 )) || { _error "当前没有规则集；请先用 [6] 添加规则集，或直接编辑 $SBD_CONFIG"; return 1; }
-    for ((i=0; i<count; i++)); do
-        sbd_ui_rows "[$((i+1))] $(jq -r --argjson i "$i" '.[$i]' <<< "$values")" || return 1
-    done
-    sbd_read_selection '选择规则集（可多选：1,3 或 1-3）' "$count" || return $?
-    raw="$SBD_REPLY"
-    tags=$(jq -Rsc --argjson values "$values" '
-        split("\n") | map(select(length>0) | tonumber - 1)
-        | [.[] as $i | $values[$i]]' <<< "$raw") || return 1
-    if [[ "$(jq length <<< "$tags")" = 1 ]]; then
-        SBD_ROUTE_MATCH=$(jq -c '{rule_set:.[0]}' <<< "$tags") || return 1
-    else
-        SBD_ROUTE_MATCH=$(jq -c '{rule_set:.}' <<< "$tags") || return 1
-    fi
+    sbd_ui_numbered "$values" || return 1
+    sbd_read_selection "选择$label（可多选：1,3 或 1-3）" "$count" || return $?
+    # 第一项是完整候选数组，随后是已校验的十进制编号。长列表不作为命令行参数传递。
+    SBD_ROUTE_MATCH=$(jq -cn --arg key "$key" '
+        input as $values | [inputs | $values[. - 1]] |
+        {($key):(if length==1 then .[0] else . end)}' <<< "$values"$'\n'"$SBD_REPLY") || return 1
+}
+
+sbd_route_rule_set_prompt() {
+    local values
+    values=$(sbd_route_rule_set_values "$1") || return 1
+    [[ "$values" != '[]' ]] || { _error "当前没有规则集；请先用 [6] 添加规则集，或直接编辑 $SBD_CONFIG"; return 1; }
+    sbd_route_tags_prompt rule_set "$values" 规则集
 }
 
 sbd_route_custom_prompt() {
@@ -500,38 +497,16 @@ sbd_route_match_value_prompt() {
     case "${SBD_ROUTE_MATCH_KIND:-}" in
         1) sbd_route_rule_set_prompt "$config" ;;
         2) sbd_route_custom_prompt ;;
-        3)
-            sbd_route_inbound_prompt "$config" || return $?
-            SBD_ROUTE_MATCH=$(jq -cn --argjson inbound "$SBD_ROUTE_INBOUND" '
-                {inbound:(if ($inbound|length)==1 then $inbound[0] else $inbound end)}') || return 1 ;;
+        3) sbd_route_inbound_prompt "$config" ;;
         *) _error '匹配方式未选择'; return 1 ;;
     esac
 }
 
 sbd_route_inbound_prompt() {
-    local config="$1" values count raw i tags
-    SBD_ROUTE_INBOUND='[]'
-    values=$(sbd_route_inbound_values "$config") || return 1
-    count=$(jq 'length' <<< "$values") || return 1
-    if (( count == 0 )); then
-        _error '当前没有 inbound/endpoint，无法添加仅 inbound 匹配'
-        return 1
-    fi
-    for ((i=0; i<count; i++)); do
-        sbd_ui_rows "[$((i+1))] $(jq -r --argjson i "$i" '.[$i]' <<< "$values")" || return 1
-    done
-    while true; do
-        sbd_read_required '选择 inbound（可多选：1,3 或 1-3）' || return $?
-        raw="$SBD_REPLY"
-        if ! tags=$(sbd_rule_selection "$raw" "$count"); then
-            _error "请输入 1 到 $count 的编号；可多选，用逗号或空格分隔，也支持 1-3 这样的范围"
-            continue
-        fi
-        SBD_ROUTE_INBOUND=$(jq -Rsc --argjson values "$values" '
-            split("\n") | map(select(length>0) | tonumber - 1)
-            | [.[] as $i | $values[$i]]' <<< "$tags") || return 1
-        return 0
-    done
+    local values
+    values=$(sbd_route_inbound_values "$1") || return 1
+    [[ "$values" != '[]' ]] || { _error '当前没有 inbound/endpoint，无法添加仅 inbound 匹配'; return 1; }
+    sbd_route_tags_prompt inbound "$values" ' inbound'
 }
 
 sbd_route_custom_outbound_prompt() {
@@ -614,7 +589,7 @@ sbd_route_rule_add_flow() {
 }
 
 sbd_route_rule_remove() {
-    local values count i rule choice id
+    local values count rules choice id
     values=$(jq -c '[.policy.route_rules[]? as $rec | {id:$rec.id, index:$rec.index, rule:$rec.expected}]
         | sort_by(.index)' "$SBD_REGISTRY") || return 1
     count=$(jq 'length' <<< "$values") || return 1
@@ -623,10 +598,8 @@ sbd_route_rule_remove() {
         return 1
     fi
     sbd_info '选择当前配置中的路由规则'
-    for ((i=0; i<count; i++)); do
-        rule=$(jq -c --argjson i "$i" '.[$i].rule' <<< "$values") || return 1
-        sbd_ui_rows "[$((i+1))] $rule" || return 1
-    done
+    rules=$(jq -c 'map(.rule)' <<< "$values") || return 1
+    sbd_ui_numbered "$rules" || return 1
     sbd_read_integer '选择要删除的路由规则' 1 "$count" || return $?
     choice="$SBD_REPLY"
     id=$(jq -r --argjson i "$((choice-1))" '.[$i].id' <<< "$values") || return 1
@@ -678,15 +651,13 @@ sbd_rule_defaults_prompt() {
 }
 
 sbd_policy_pick() {
-    local values="$1" label="$2" count i text
+    local values label="$2" count
+    values=$(jq -c 'map(if type=="string" then . else (.id // .tag) end)' <<< "$1") || return 1
     count=$(jq -er 'length' <<< "$values") || return 1
     (( count > 0 )) || { _error '暂无可选择对象'; return 1; }
-    for ((i=0; i<count; i++)); do
-        text=$(jq -r --argjson i "$i" '.[$i] | if type=="string" then . else (.id // .tag) end' <<< "$values") || return 1
-        sbd_ui_rows "[$((i+1))] $text"
-    done
+    sbd_ui_numbered "$values" || return 1
     sbd_read_integer "$label" 1 "$count" || return $?
-    SBD_REPLY=$(jq -r --argjson i "$((SBD_REPLY-1))" '.[$i] | if type=="string" then . else (.id // .tag) end' <<< "$values") || return 1
+    SBD_REPLY=$(jq -er --argjson i "$((SBD_REPLY-1))" '.[$i]' <<< "$values") || return 1
 }
 
 sbd_policy_target() {

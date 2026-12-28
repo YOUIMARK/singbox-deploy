@@ -50,3 +50,18 @@
 ; 尝试找到仍可能被回放，却在下一首帧前已被淘汰的 ID。
 (assert (>= after (- (* 2 w) 1)))
 (check-sat)
+
+(reset)
+(set-logic QF_UF)
+; 卸载 helper 的 ready 事实只能在停止、禁用、服务文件撤下和 reload 成功后建立。
+(declare-const stopped Bool)
+(declare-const disabled Bool)
+(declare-const service_removed Bool)
+(declare-const reloaded Bool)
+(declare-const ready Bool)
+(define-fun next_ready () Bool
+  (and stopped disabled service_removed reloaded))
+(assert (= ready next_ready))
+(assert (not (=> ready
+  (and stopped disabled service_removed reloaded))))
+(check-sat)

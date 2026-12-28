@@ -82,28 +82,40 @@ sbd_ui_item() {
     else printf '%s' "$text"; fi
 }
 
+# 动态列表固定为单列。编号直接来自 JSON 下标，标签中的换行不参与分项。
+sbd_ui_numbered() {
+    local green='' reset=''
+    SBD_UI_AFTER_PROMPT=false
+    if sbd_ui_terminal && [[ -z "${NO_COLOR:-}" ]]; then green=$'\033[32m'; reset=$'\033[0m'; fi
+    jq -r --arg green "$green" --arg reset "$reset" '
+        to_entries[] | "  \($green)[\(.key+1)]\($reset) \(.value)"' <<< "$1"
+}
+
 sbd_ui_rows() {
     local cols left right width right_width pad span gap
     span=$(( ${SBD_UI_COLUMN_START:-23} - 2 ))
     gap="${SBD_UI_COLUMN_GAP:-3}"
     SBD_UI_AFTER_PROMPT=false
-    cols=$(sbd_ui_columns)
-    (( cols <= 100 )) || cols=100
+    if (( $# > 1 )) && [[ "${SBD_UI_SINGLE_COLUMN:-false}" != true ]]; then
+        cols=$(sbd_ui_columns)
+        (( cols <= 100 )) || cols=100
+    fi
     while (( $# > 0 )); do
         left="$1"; shift
         right="${1:-}"
         (( $# == 0 )) || shift
-        width=$(sbd_ui_width "$left") || return 1
-        right_width=$(sbd_ui_width "$right") || return 1
-        # 短项共用右列起点；长菜单整组单列，直接渲染的长项也不强挤双列。
-        if [[ "${SBD_UI_SINGLE_COLUMN:-false}" != true && -n "$right" ]] && (( cols >= 76 && width <= span-gap && right_width <= cols-span-4 )); then
-            printf '  '; sbd_ui_item "$left"
-            pad=$(( span-width )); printf '%*s' "$pad" ''
-            sbd_ui_item "$right"; printf '\n'
-        else
-            printf '  '; sbd_ui_item "$left"; printf '\n'
-            if [[ -n "$right" ]]; then printf '  '; sbd_ui_item "$right"; printf '\n'; fi
+        printf '  '; sbd_ui_item "$left"
+        if [[ -n "$right" ]]; then
+            pad=0
+            if [[ "${SBD_UI_SINGLE_COLUMN:-false}" != true ]] && (( cols >= 76 )); then
+                width=$(sbd_ui_width "$left") || return 1
+                right_width=$(sbd_ui_width "$right") || return 1
+                if (( width <= span-gap && right_width <= cols-span-4 )); then pad=$((span-width)); fi
+            fi
+            if (( pad )); then printf '%*s' "$pad" ''; else printf '\n  '; fi
+            sbd_ui_item "$right"
         fi
+        printf '\n'
     done
 }
 

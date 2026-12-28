@@ -895,16 +895,12 @@ sbd_entry_password_prompt() {
 }
 
 sbd_entry_choose() {
-    local values="$1" label="$2" back="${3:-false}" count index name low=1
+    local values="$1" label="$2" back="${3:-false}" count names low=1
     count=$(jq -er 'length' <<< "$values") || { _error '读取选择列表失败'; return 1; }
     (( count > 0 )) || { _error '暂无可选择资料，请先创建或导入'; return 1; }
-    index=0
-    while (( index < count )); do
-        name=$(jq -r --argjson index "$index" '.[$index] | (.id // .tag) as $id | (.name // .server_name // $id) as $name |
-            if $name==$id then $name else "\($name) (\($id))" end' <<< "$values") || return 1
-        sbd_ui_rows "[$((index+1))] $name"
-        index=$((index+1))
-    done
+    names=$(jq -c 'map((.id // .tag) as $id | (.name // .server_name // $id) as $name |
+        if $name==$id then $name else "\($name) (\($id))" end)' <<< "$values") || return 1
+    sbd_ui_numbered "$names" || return 1
     if [[ "$back" = true ]]; then sbd_ui_options '[0] 返回上一级'; low=0; fi
     sbd_read_integer "$label" "$low" "$count" || return $?
     [[ "$SBD_REPLY" != 0 ]] || return 2
@@ -1670,22 +1666,20 @@ sbd_entry_change_prompt() {
 }
 
 sbd_entries_list() {
-    local values count index row reply page id hint label invalid
+    local values count index rows reply page id hint label invalid
     while true; do
         # 重建可能同步端口和配置档，列表与编号都使用最新登记。
-        values=$(jq -c '.nodes | if type=="array" then . else error("nodes must be an array") end' "$SBD_REGISTRY") || { _error '读取节点列表失败'; return 1; }
+        values=$(jq -c '.nodes | if type=="array" then
+            map({id, row:"\(.id)  \(.name)  \(.profile)  \(.client.server):\(.client.server_port)"})
+            else error("nodes must be an array") end' "$SBD_REGISTRY") || { _error '读取节点列表失败'; return 1; }
         count=$(jq -er 'length' <<< "$values") || { _error '读取节点列表失败'; return 1; }
         sbd_ui_begin '查看节点'
         page="$SBD_UI_PAGE"
-        index=0
         if (( count == 0 )); then
             printf '暂无节点，请先添加节点\n'
         else
-            while (( index < count )); do
-                row=$(jq -r --argjson index "$index" '.[$index] | "[\($index + 1)] \(.id)  \(.name)  \(.profile)  \(.client.server):\(.client.server_port)"' <<< "$values") || { _error '读取节点列表失败'; return 1; }
-                sbd_ui_rows "$row"
-                index=$((index + 1))
-            done
+            rows=$(jq -c 'map(.row)' <<< "$values") || return 1
+            sbd_ui_numbered "$rows" || return 1
         fi
         printf '\n'
         sbd_ui_rows '[a] 查看全部节点链接（含凭据）' '[r] 重新生成全部节点链接与配置'

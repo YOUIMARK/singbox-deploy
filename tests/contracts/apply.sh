@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2329
+# shellcheck disable=SC2016,SC2329
 . "$(dirname -- "${BASH_SOURCE[0]}")/../support/harness.sh"
 
 commit_valid() {
@@ -125,17 +125,104 @@ rollback_failure() {
     t_unchanged
 }
 kill_recovery() {
+    local target
     t_seed
     mv() {
-        if [[ "${!#}" = "$SBD_STATE" ]]; then kill -KILL "$BASHPID"; fi
-        command mv "$@"
+        command mv "$@" || return 1
+        if [[ "${!#}" = "$target" ]]; then kill -KILL "$BASHPID"; fi
     }
-    t_run 137 sbd_apply t_edit_debug
-    t_assert '强杀发生在配置已替换之后' jq -e '.log.level=="debug"' "$SBD_CONFIG"
-    t_assert '保留未完成记录' test -f "$SBD_WORK/active/journal.json"
-    unset -f mv
+    # 依次截断所有发布前缀，包括 state 已替换、accepted 尚未写入的窗口。
+    for target in "$SBD_SCHEMA" "$SBD_CONFIG" "$SBD_REGISTRY" "$SBD_EXPORTS" "$SBD_STATE"; do
+        t_run 137 sbd_apply t_edit_debug
+        t_assert "中断后仍有 pending 日志 $target" jq -e '.phase=="pending"' "$SBD_WORK/active/journal.json"
+        (unset -f mv; t_run 0 sbd_recover; t_run 0 sbd_recover) || exit 1
+        t_unchanged
+    done
+}
+journal_consistency() {
+    local dir key change
+    t_seed
+    dir="$SBD_WORK/active"
+    t_run 0 sbd_snapshot "$dir" stopped
+    cp "$dir/journal.json" "$CASE_TMP/good" || exit 1
+    printf '{"edited":true}\n' > "$SBD_SCHEMA" || exit 1
+    for key in schema config registry exports state; do
+        for change in 'del(.present[$key])' '.present[$key]="true"' '.present[$key]=(.present[$key]|not)'; do
+            jq --arg key "$key" "$change" "$CASE_TMP/good" > "$dir/journal.json" || exit 1
+            t_run 1 sbd_recover
+            t_assert "日志冲突时不写第一个资源 $key $change" jq -e '.edited' "$SBD_SCHEMA"
+            t_assert '损坏日志保留恢复源' test -s "$dir/before/config"
+        done
+    done
+    for change in '.created_materials=false' '.retired_materials=["/tmp/outside"]' '.created_materials=["\n"]'; do
+        jq "$change" "$CASE_TMP/good" > "$dir/journal.json" || exit 1
+        t_run 1 sbd_recover
+        t_assert '材料记录损坏时不写活跃事实' jq -e '.edited' "$SBD_SCHEMA"
+    done
+    cp "$CASE_TMP/good" "$dir/journal.json" || exit 1
+    t_run 0 sbd_recover
     t_run 0 sbd_recover
     t_unchanged
+}
+cleanup_interrupted() {
+    local phase="$1"
+    t_seed
+    if [[ "$phase" = accepted ]]; then
+        t_run 0 sbd_apply t_edit_debug
+    else
+        # 只让提交失败一次，恢复原文件成功后再中断清理。
+        mv() {
+            if [[ "${!#}" = "$SBD_STATE" && ! -e "$CASE_TMP/failed" ]]; then
+                : > "$CASE_TMP/failed"; return 1
+            fi
+            command mv "$@"
+        }
+    fi
+    rm() {
+        local dir
+        for dir in "$@"; do
+            if [[ -d "$dir/before" ]]; then
+                command rm -- "$dir/before/config" || exit 1
+                kill -KILL "$BASHPID"
+            fi
+        done
+        command rm "$@"
+    }
+    t_run 137 sbd_apply t_edit_debug
+    unset -f rm mv
+    t_run 0 sbd_recover
+    t_run 0 sbd_recover
+    t_assert '清理中断后可重复恢复' test ! -e "$SBD_WORK/active"
+    if [[ "$phase" = accepted ]]; then
+        t_assert '已接受的修订不回退' jq -e '.revision==2' "$SBD_STATE"
+        t_assert '留下的快照恰为上一版' jq -e '.revision==1' "$SBD_WORK/previous/before/state"
+        t_assert '上一版仍可恢复' sbd_journal_valid "$SBD_WORK/previous"
+    else
+        t_unchanged
+    fi
+}
+history_materials() {
+    local directory n
+    t_seed
+    t_run 0 sbd_apply sbd_tls_material_add self_signed 192.0.2.1
+    directory=$(jq -er '.tls.certificates[0].directory' "$SBD_REGISTRY") || exit 1
+    for n in 1 2 3; do
+        t_run 0 sbd_history_restore
+        t_assert '撤销与再做都要保留所需材料' test -s "$directory/key.pem"
+        t_assert '偶数次撤销才有证书登记' test "$(jq '.tls.certificates|length' "$SBD_REGISTRY")" = "$((1 - n % 2))"
+    done
+    t_run 0 sbd_apply t_edit_debug
+    t_assert '最后一个引用该材料的快照过期后回收私钥' test ! -e "$directory"
+}
+tidy_after_crash() {
+    t_seed
+    mv() { [[ "${!#}" != "$SBD_STATE" ]] || kill -KILL "$BASHPID"; command mv "$@"; }
+    t_run 137 sbd_apply t_edit_debug
+    unset -f mv
+    t_run 0 sbd_check_config_tidy
+    t_assert '已打开的另一个菜单先恢复再整理' test ! -e "$SBD_WORK/active"
+    t_assert '整理不能采纳半提交的配置' cmp -s "$CASE_TMP/old-config" "$SBD_CONFIG"
+    t_assert '修订号没有前进' jq -e '.revision==0' "$SBD_STATE"
 }
 lock_collision() {
     t_seed
@@ -157,6 +244,11 @@ t_case 'format 失败不落盘' format_failure
 t_case 'state 提交失败整组回滚' state_failure
 t_case '启动失败恢复旧文件后再恢复服务' runtime_failure
 t_case '回滚再失败保留恢复源并可重试' rollback_failure
-t_case '真实 SIGKILL 后恢复' kill_recovery
+t_case '每个发布步骤后 SIGKILL 都能重复恢复' kill_recovery
+t_case '存在性记录和材料列表损坏时整组拒绝，修正后可重试' journal_consistency
+t_case '已接受后淘汰旧快照时遭 SIGKILL' cleanup_interrupted accepted
+t_case '回滚完成后清理现场时遭 SIGKILL' cleanup_interrupted pending
+t_case '撤销互为逆操作，材料随最终持有者回收' history_materials
+t_case '配置整理先恢复其他会话的未完成事务' tidy_after_crash
 t_case '真实写锁冲突拒绝变更' lock_collision
 t_finish

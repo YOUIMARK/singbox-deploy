@@ -78,6 +78,8 @@ uninstall_failure() {
     t_assert '未确认停止不删除入口或服务' test -L "$SBD_COMMAND"
     t_assert '未确认停止不删除服务定义' test -f "$CASE_TMP/etc/service"
     t_assert '保留可重试清单' test -f "$SBD_STATE_DIR/uninstall.json"
+    t_run 1 python3 -I "$SBD_WORK/uninstall-helper.py" apply "$SBD_STATE_DIR/uninstall.json"
+    t_assert '未停止时不能独立执行文件清理' test -x "$SBD_BINARY"
 }
 uninstall_retry_finishes() {
     u_seed
@@ -129,6 +131,7 @@ uninstall_retry_lock_first() {
     local plan held
     plan=$(sbd_uninstall_plan purge) || exit 1
     cp "$SBD_APP/support/uninstall_plan.py" "$SBD_WORK/uninstall-helper.py" || exit 1
+    plan=$(jq '.ready=true' <<< "$plan") || exit 1
     printf '%s\n' "$plan" > "$SBD_STATE_DIR/uninstall.json" || exit 1
     mkdir -p -m 700 -- "$SBD_ROOT/run" || exit 1
     exec {held}>"$SBD_LOCK" || exit 1
@@ -140,6 +143,8 @@ uninstall_retry_lock_first() {
     t_assert '锁冲突不清理部署文件' test -f "$SBD_APP/singbox-deploy.sh"
     t_assert '锁冲突不清理重试清单' test -f "$SBD_STATE_DIR/uninstall.json"
     t_assert '锁冲突不清理 helper' test -f "$SBD_WORK/uninstall-helper.py"
+    t_run 1 python3 -I "$SBD_WORK/uninstall-helper.py" apply "$SBD_STATE_DIR/uninstall.json" 0 < /dev/null
+    t_assert '无关描述符不能代替写锁' test -s "$SBD_CONFIG"
     t_run 0 python3 -I "$SBD_WORK/uninstall-helper.py" apply "$SBD_STATE_DIR/uninstall.json"
     t_assert '释放锁后重试完成' test ! -e "$SBD_ROOT"
 }

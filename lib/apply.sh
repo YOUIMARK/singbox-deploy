@@ -61,8 +61,10 @@ sbd_material_path() {
 
 sbd_material_journal_valid() {
     local journal="$1" paths path
-    jq -e 'all([(.created_materials // []), (.retired_materials // [])][];
-        type=="array" and all(.[]; type=="string"))' "$journal" >/dev/null || { _error '材料记录损坏'; return 1; }
+    jq -e 'type=="object" and
+        (.created_materials | if . == null then true else type=="array" and all(.[]; type=="string" and length>0 and (contains("\n")|not) and (contains("\r")|not)) end) and
+        (.retired_materials | if . == null then true else type=="array" and all(.[]; type=="string" and length>0 and (contains("\n")|not) and (contains("\r")|not)) end)' \
+        "$journal" >/dev/null || { _error '材料记录损坏'; return 1; }
     paths=$(jq -r '[(.created_materials // [])[],(.retired_materials // [])[]][]' "$journal") || return 1
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
@@ -105,45 +107,48 @@ sbd_work_remove() {
     [[ ! -e "$path" && ! -L "$path" ]] && return 0
     [[ ! -L "$path" ]] || { _error "恢复目录不能是符号链接: $path"; return 1; }
     resolved=$(cd -- "$path" && pwd -P) || { _error "无法确认恢复目录: $path"; return 1; }
-    case "$resolved" in "$SBD_WORK/active"|"$SBD_WORK/previous") ;; *) _error '拒绝清理范围外的目录'; return 1 ;; esac
+    [[ "$resolved" = "$SBD_WORK/active" ]] || { _error '拒绝清理范围外的目录'; return 1; }
+    # 只有未发布或已恢复完毕的事务会走到这里。先撤下日志，中断后只需清空暂存。
+    rm -f -- "$resolved/journal.json" || { _error '无法撤下已结束的事务记录'; return 1; }
     rm -rf -- "$resolved" || { _error "恢复目录清理失败: $resolved"; return 1; }
 }
 
 # 事务记录只有在格式、阶段、资源存在性与恢复副本都一致时才可信；任何不一致都保留现场。
 sbd_journal_valid() {
-    local dir="$1" key had kind keys
-    if ! sbd_object "$dir/journal.json" || ! jq -e '
+    local dir="$1" key had kind keys copy
+    if [[ -L "$dir" ]] || ! kind=$(jq -ser 'select(length==1) | .[0] | select(
         .format == 1 and (.phase == "pending" or .phase == "accepted")
         and (((.kind == "config" or .kind == "engine") and (.runtime == "running" or .runtime == "stopped"))
             or (.kind == "install" and .runtime == "unchanged"))
-    ' "$dir/journal.json" >/dev/null 2>&1; then
+    ) | .kind' "$dir/journal.json" 2>/dev/null); then
         _error '事务记录损坏，已保留现场'; return 1
     fi
-    kind=$(jq -r '.kind' "$dir/journal.json") || return 1
     sbd_material_journal_valid "$dir/journal.json" || return 1
     keys=$(sbd_resources "$kind") || return 1
     if [[ "$kind" = engine ]]; then
         jq -e '(.backend=="systemd" or .backend=="openrc") and (.enabled=="enabled" or .enabled=="disabled")' "$dir/journal.json" >/dev/null || { _error '核心事务后端或自启事实无效'; return 1; }
     fi
     for key in $keys; do
-        jq -e --arg key "$key" '(.present[$key] | type) == "boolean"' "$dir/journal.json" >/dev/null || { _error '事务存在性记录无效'; return 1; }
-        had=$(jq -r --arg key "$key" '.present[$key]' "$dir/journal.json") || return 1
-        if [[ "$had" = true ]]; then
-            if [[ "$key" = exports || "$key" = app || "$key" = engine ]]; then
-                [[ -d "$dir/before/$key" && ! -L "$dir/before/$key" ]] || { _error "目录恢复副本缺失: $key"; return 1; }
-            elif [[ "$key" = command ]]; then
-                [[ -L "$dir/before/$key" ]] || { _error '命令链接恢复副本缺失'; return 1; }
-            elif [[ "$key" = service || "$key" = logrotate ]]; then
-                [[ -s "$dir/before/$key" && ! -L "$dir/before/$key" ]] || { _error "服务恢复副本缺失: $key"; return 1; }
-            else
-                sbd_object "$dir/before/$key" || { _error "恢复副本缺失或损坏: $key"; return 1; }
-            fi
+        copy="$dir/before/$key"
+        had=$(jq -er --arg key "$key" '.present[$key] | select(type=="boolean") | tostring' "$dir/journal.json") ||
+            { _error '事务存在性记录无效'; return 1; }
+        if [[ "$had" = false ]]; then
+            [[ ! -e "$copy" && ! -L "$copy" ]] || { _error "存在性记录与恢复副本冲突: $key"; return 1; }
+        elif [[ "$key" = exports || "$key" = app || "$key" = engine ]]; then
+            [[ -d "$copy" && ! -L "$copy" ]] || { _error "目录恢复副本缺失: $key"; return 1; }
+        elif [[ "$key" = command ]]; then
+            [[ -L "$copy" ]] || { _error '命令链接恢复副本缺失'; return 1; }
+        elif [[ "$key" = service || "$key" = logrotate ]]; then
+            [[ -s "$copy" && ! -L "$copy" ]] || { _error "服务恢复副本缺失: $key"; return 1; }
+        else
+            sbd_object "$copy" || { _error "恢复副本缺失或损坏: $key"; return 1; }
         fi
     done
 }
 
 sbd_snapshot() {
-    local dir="$1" runtime="$2" kind="${3:-config}" key path present='{}' had keys content backend enabled
+    local dir="$1" runtime="$2" kind="${3:-config}" key path had keys content backend enabled
+    local -a present=()
     mkdir -p -- "$dir/before" || { _error '无法创建快照目录'; return 1; }
     keys=$(sbd_resources "$kind") || return 1
     for key in $keys; do
@@ -159,9 +164,11 @@ sbd_snapshot() {
             fi
             had=true
         fi
-        present=$(jq --arg key "$key" --argjson had "$had" '. + {($key): $had}' <<< "$present") || return 1
+        present+=(--argjson "$key" "$had")
     done
-    content=$(jq -n --arg runtime "$runtime" --arg kind "$kind" --argjson present "$present" '{format:1,kind:$kind,phase:"pending",runtime:$runtime,present:$present}') || { _error '生成事务记录失败'; return 1; }
+    content=$(jq -n --arg runtime "$runtime" --arg kind "$kind" "${present[@]}" '
+        {format:1,kind:$kind,phase:"pending",runtime:$runtime,present:($ARGS.named | del(.kind,.runtime))}') ||
+        { _error '生成事务记录失败'; return 1; }
     if [[ "$kind" = engine ]]; then
         if ! backend=$(sbd_backend) || ! enabled=$(sbd_service_enabled); then _error '无法记录旧服务事实'; return 1; fi
         content=$(jq --arg backend "$backend" --arg enabled "$enabled" '. + {backend:$backend,enabled:$enabled}' <<< "$content") || return 1
@@ -240,16 +247,30 @@ sbd_restore_snapshot() {
 
 sbd_finish_accepted() {
     local active="$SBD_WORK/active" previous="$SBD_WORK/previous"
-    # 手动恢复使用的目标副本不归档为递归嵌套历史；已接受后仅重试收尾。
-    if [[ -e "$active/target" ]]; then
-        rm -rf -- "$active/target" || { _error '恢复已接受，但目标临时副本清理失败'; return 1; }
-    fi
     if [[ -e "$previous" ]]; then
         sbd_journal_valid "$previous" || return 1
         sbd_material_cleanup "$previous/journal.json" retired_materials || return 1
-        sbd_work_remove "$previous" || return 1
+        # 先原子摘下旧快照。清理中断后不会再把删了一半的目录当作恢复源。
+        mv -- "$previous" "$active/obsolete" || { _error '旧快照移出失败'; return 1; }
     fi
+    # 归档只需 before 和日志。target 来自旧版手动恢复。
+    rm -rf -- "$active/obsolete" "$active/after" "$active/check" "$active/target" ||
+        { _error '事务已接受，暂存清理失败'; return 1; }
     mv -- "$active" "$previous" || { _error '新事实已接受，但快照归档失败；下次启动仅重试收尾'; return 1; }
+}
+
+sbd_accept() {
+    local journal="$SBD_WORK/active/journal.json" content
+    # 撤销时交换新建与退休材料。再撤销一次应当恢复原来的归属。
+    if ! content=$(jq --slurpfile undo "${1:-/dev/null}" '
+        .phase="accepted" | if $undo == [] then . else
+            .created_materials=($undo[0].retired_materials // []) |
+            .retired_materials=($undo[0].created_materials // []) end' "$journal") ||
+        ! sbd_record_write "$journal" "$content"; then
+        _error '事务完成记录写入失败'; sbd_apply_abort; return 1
+    fi
+    sbd_finish_accepted || return 1
+    trap - INT TERM HUP
 }
 
 sbd_recover_locked() {
@@ -354,10 +375,7 @@ sbd_apply_locked() {
     if ! sbd_record_write "$stage/state.json" "$content" || ! sbd_atomic_file "$stage/state.json" "$SBD_STATE"; then
         sbd_apply_abort; return 1
     fi
-    content=$(jq '.phase="accepted"' "$dir/journal.json") || { _error '生成完成记录失败'; sbd_apply_abort; return 1; }
-    sbd_record_write "$dir/journal.json" "$content" || { sbd_apply_abort; return 1; }
-    sbd_finish_accepted || return 1
-    trap - INT TERM HUP
+    sbd_accept
 }
 
 sbd_apply() { sbd_write_lock sbd_apply_locked "$@"; }
@@ -530,7 +548,7 @@ sbd_migrate_legacy_layout() { sbd_write_lock sbd_migrate_legacy_layout_locked; }
 
 # 恢复最近一次已接受事务的 before 快照：先校验候选，再按记录替换资源并恢复运行态。
 sbd_history_restore_locked() {
-    local previous="$SBD_WORK/previous" active="$SBD_WORK/active" destination="$SBD_WORK/active/target" kind runtime content revision binary
+    local previous="$SBD_WORK/previous" active="$SBD_WORK/active" kind runtime content revision binary
     sbd_recover_locked || return 1
     [[ -d "$previous" ]] || { _error '没有最近恢复源'; return 1; }
     sbd_journal_valid "$previous" || return 1
@@ -541,31 +559,26 @@ sbd_history_restore_locked() {
     fi
     runtime=unchanged; [[ "$kind" = install ]] || runtime=$(sbd_service_state) || return 1
     mkdir -p "$active" || { _error '创建恢复候选失败'; return 1; }
-    cp -a "$previous" "$destination" || { _error '保存完整恢复目标失败'; sbd_work_remove "$active"; return 1; }
-    # 恢复目标仍是完整快照；失败回滚时 active/before 保留本次操作前的现场。
-    if [[ -f "$destination/before/config" ]]; then
+    # 持锁到接受为止，previous 只读。只复制校验会改写的配置，失败仍用 active/before 回滚。
+    if [[ -f "$previous/before/config" ]]; then
         mkdir "$active/check" || return 1
-        cp "$destination/before/config" "$active/check/config.json" || return 1
+        cp "$previous/before/config" "$active/check/config.json" || return 1
         binary="$SBD_BINARY"
-        if [[ "$kind" = engine && -x "$destination/before/engine/sing-box" ]]; then binary="$destination/before/engine/sing-box"; fi
+        if [[ "$kind" = engine && -x "$previous/before/engine/sing-box" ]]; then binary="$previous/before/engine/sing-box"; fi
         SBD_BINARY="$binary" sbd_prepare_config "$active/check" || { sbd_work_remove "$active"; return 1; }
     fi
-    if [[ "$kind" = install && -d "$destination/before/app" ]]; then
-        ( . "$SBD_APP/install.sh"; sbd_install_validate "$destination/before/app" ) || { sbd_work_remove "$active"; return 1; }
+    if [[ "$kind" = install && -d "$previous/before/app" ]]; then
+        ( . "$SBD_APP/install.sh"; sbd_install_validate "$previous/before/app" ) || { sbd_work_remove "$active"; return 1; }
     fi
     revision=$(sbd_integer "$(jq -r .revision "$SBD_STATE")" 0 999999998) || { _error '当前修订号无效'; return 1; }
     sbd_snapshot "$active" "$runtime" "$kind" || return 1
     trap sbd_apply_signal INT TERM HUP
-    if ! sbd_restore_snapshot "$destination"; then sbd_apply_abort; return 1; fi
+    if ! sbd_restore_snapshot "$previous"; then sbd_apply_abort; return 1; fi
     if [[ -f "$SBD_STATE" ]]; then
         content=$(jq --argjson revision "$((revision+1))" '.revision=$revision' "$SBD_STATE") || { sbd_apply_abort; return 1; }
         sbd_record_write "$SBD_STATE" "$content" || { sbd_apply_abort; return 1; }
     fi
-    # 被撤销操作新建的材料，作为本次退休材料随最近恢复源保留。
-    content=$(jq --slurpfile target "$destination/journal.json" '.phase="accepted" | .retired_materials=($target[0].created_materials // [])' "$active/journal.json") || { sbd_apply_abort; return 1; }
-    sbd_record_write "$active/journal.json" "$content" || { sbd_apply_abort; return 1; }
-    sbd_finish_accepted || return 1
-    trap - INT TERM HUP
+    sbd_accept "$previous/journal.json"
 }
 
 sbd_history_restore() { sbd_write_lock sbd_history_restore_locked; }

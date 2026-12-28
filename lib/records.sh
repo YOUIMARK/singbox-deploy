@@ -24,11 +24,12 @@ sbd_record_write() {
         _error "记录必须是单个 JSON 对象: $target"
         return 1
     fi
-    if ! sbd_atomic_file "$tmp" "$target"; then
+    # mktemp 已在目标目录生成 0600 文件，直接发布校验过的同一份记录。
+    if [[ -d "$target" ]] || ! mv -f -- "$tmp" "$target"; then
         rm -f -- "$tmp"
+        _error "记录提交失败: $target"
         return 1
     fi
-    rm -f -- "$tmp" || { _error "记录临时文件清理失败: $tmp"; return 1; }
 }
 
 sbd_record_read() {

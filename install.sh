@@ -156,10 +156,7 @@ sbd_install_publish_locked() {
         ! sbd_install_command; then
         sbd_apply_abort; return 1
     fi
-    content=$(jq '.phase="accepted"' "$dir/journal.json") || { _error '生成安装完成记录失败'; sbd_apply_abort; return 1; }
-    sbd_record_write "$dir/journal.json" "$content" || { sbd_apply_abort; return 1; }
-    sbd_finish_accepted || return 1
-    trap - INT TERM HUP
+    sbd_accept || return 1
     # Python 常驻进程不会自动加载替换后的代码。发布完成后只重启已启用的监控。
     if [[ -d "$SBD_STATE_DIR/users" ]] && jq -e '.sharing != null' "$SBD_REGISTRY" >/dev/null; then
         sbd_users_change_locked repair || _error '管理器已更新，监控未确认，请在用户管理中选择修复监控'

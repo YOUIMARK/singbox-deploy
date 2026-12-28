@@ -437,10 +437,7 @@ sbd_engine_commit_locked() {
         _error '核心落地版本、服务应用或 state 提交失败'
         sbd_apply_abort; return 1
     fi
-    content=$(jq '.phase="accepted"' "$dir/journal.json") || { _error '生成核心完成记录失败'; sbd_apply_abort; return 1; }
-    sbd_record_write "$dir/journal.json" "$content" || { sbd_apply_abort; return 1; }
-    sbd_finish_accepted || return 1
-    trap - INT TERM HUP
+    sbd_accept
 }
 
 sbd_engine_commit() { sbd_write_lock sbd_engine_commit_locked "$1"; }
@@ -548,7 +545,7 @@ sbd_uninstall_plan() {
 }
 
 sbd_uninstall_locked() {
-    local mode="$1" expected="$2" plan backend service rotate content helper="$SBD_WORK/uninstall-helper.py" path
+    local mode="$1" expected="$2" plan backend service rotate helper="$SBD_WORK/uninstall-helper.py"
     sbd_recover_locked || return 1
     [[ ! -d "$SBD_STATE_DIR/users" ]] || { _error '请先在用户管理中关闭共享并移除监控服务'; return 1; }
     backend=$(sbd_backend) && service=$(sbd_service_file "$backend") && rotate=$(sbd_logrotate_file) || return 1
@@ -558,6 +555,8 @@ sbd_uninstall_locked() {
     fi
     plan=$(sbd_uninstall_plan "$mode") || return 1
     [[ "$plan" = "$expected" ]] || { _error '卸载清单在确认后变化，请重新预览确认'; return 1; }
+    # 只有确认服务停止、服务文件已撤下并完成 reload 后，独立 helper 才能删除运行文件。
+    plan=$(jq '. + {ready:false}' <<< "$plan") || return 1
     sbd_record_write "$SBD_STATE_DIR/uninstall.json" "$plan" || return 1
     cp "$SBD_APP/support/uninstall_plan.py" "$helper" || { _error '保留可重试卸载 helper 失败'; return 1; }
     sbd_engine_stopped || return 1
@@ -565,24 +564,12 @@ sbd_uninstall_locked() {
     if [[ -e "$service" ]] && ! rm -- "$service"; then _error '服务文件删除失败，卸载未完成'; return 1; fi
     if [[ -e "$rotate" ]] && ! rm -- "$rotate"; then _error '轮换文件删除失败，卸载未完成'; return 1; fi
     sbd_service_reload || return 1
-    # helper 与清单保留在部署树内，部分失败时可按准确路径重试，不假报完整卸载。
-    python3 -I "$helper" apply "$SBD_STATE_DIR/uninstall.json" --defer-finish || { _error "文件卸载未完成；清单: $SBD_STATE_DIR/uninstall.json；重试: python3 -I $helper apply $SBD_STATE_DIR/uninstall.json"; return 1; }
-    if [[ "$mode" = keep ]]; then
-        content=$(jq '. + {installed:false}' "$SBD_STATE") || return 1
-        sbd_record_write "$SBD_STATE" "$content" || return 1
-    else
-        for path in "$SBD_STATE" "$SBD_REGISTRY"; do rm -f -- "$path" || { _error '自有状态文件清理失败'; return 1; }; done
-    fi
-    rm -f -- "$SBD_COMMAND" || { _error '快捷命令清理失败'; return 1; }
-    rm -f -- "$helper" "$SBD_STATE_DIR/uninstall.json" || { _error '卸载收尾未完成'; return 1; }
-    # 卸载收尾全部完成后再删除部署私有写锁；锁名过早消失会让并行操作取得新锁。
-    rm -f -- "$SBD_LOCK" || { _error '部署私有写锁清理失败'; return 1; }
-    rmdir -- "$SBD_ROOT/run" 2>/dev/null || true
-    # helper 和可重试清单会暂时占用 state/work，收尾后只删除确定已空的目录。
-    rmdir -- "$SBD_WORK" 2>/dev/null || true
+    plan=$(jq '.ready=true' "$SBD_STATE_DIR/uninstall.json") || return 1
+    sbd_record_write "$SBD_STATE_DIR/uninstall.json" "$plan" || return 1
+    # 首次卸载和独立重试共用同一收尾顺序。首次直接继承外层写锁。
+    python3 -I "$helper" apply "$SBD_STATE_DIR/uninstall.json" "$SBD_WRITE_FD" || { _error "文件卸载未完成；清单: $SBD_STATE_DIR/uninstall.json；重试: python3 -I $helper apply $SBD_STATE_DIR/uninstall.json"; return 1; }
     if [[ "$mode" = purge ]]; then
-        rmdir -- "$SBD_STATE_DIR" 2>/dev/null || true
-        if rmdir -- "$SBD_ROOT" 2>/dev/null; then
+        if [[ ! -e "$SBD_ROOT" ]]; then
             sbd_info '已清除可确认归属的数据；空的部署根目录已删除'
         else
             sbd_info "已清除可确认归属的数据；未知或未托管内容仍在 $SBD_ROOT"

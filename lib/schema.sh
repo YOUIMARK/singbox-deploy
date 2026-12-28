@@ -121,6 +121,7 @@ sbd_check_config() {
 sbd_check_config_tidy_locked() {
     local stage rc=0
     [[ -n "${SBD_WORK:-}" ]] || { _error '整理暂存目录未初始化'; return 1; }
+    sbd_recover_locked || return 1
     stage="$SBD_WORK/config-tidy"
     sbd_check_config || return 1
     sbd_directories || return 1

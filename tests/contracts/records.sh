@@ -8,6 +8,7 @@ roundtrip() {
     t_run 0 sbd_record_write "$SBD_STATE" '{"name":"中文","text":"a\\b\nquote\"","format":1,"revision":0}'
     t_assert '内容原样可读' jq -e '.name=="中文" and .text=="a\\b\nquote\""' "$SBD_STATE"
     t_run 0 sbd_record_read "$SBD_STATE"
+    t_assert '记录仅限当前用户读写' test "$(stat -c '%a' "$SBD_STATE")" = 600
 }
 invalid_records() {
     t_fresh
@@ -24,6 +25,7 @@ write_failure() {
     mv() { return 1; }
     t_run 1 sbd_record_write "$SBD_STATE" '{"replacement":true}'
     t_assert '替换失败保留原字节' cmp -s "$SBD_STATE" "$CASE_TMP/before"
+    t_assert '失败后无记录暂存残留' test -z "$(compgen -G "$SBD_STATE.record.*")"
 }
 policy_records_contract() {
     t_fresh
