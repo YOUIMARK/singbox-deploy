@@ -32,7 +32,7 @@ sbd_install_manifest() {
         SBD_INSTALL_FILES+=("$rel")
     done < "$source/manifest.txt"
     # 清单必须含入口加载与运行所需文件；缺一项安装后无法启动。
-    for rel in install.sh singbox-deploy.sh VERSION manifest.txt SHA256SUMS lib/input.sh lib/host.sh lib/records.sh lib/apply.sh lib/console.sh lib/outbounds.sh lib/users.sh support/users.py support/traffic.py support/validate_schema.py support/policy_records.py support/dns_settings.py support/outbound_link.py support/warp.py support/uninstall_plan.py presets/base.json; do
+    for rel in install.sh singbox-deploy.sh VERSION manifest.txt SHA256SUMS lib/input.sh lib/host.sh lib/records.sh lib/apply.sh lib/console.sh lib/outbounds.sh lib/users.sh support/users.py support/traffic.py support/traffic_meter.py support/validate_schema.py support/policy_records.py support/dns_settings.py support/outbound_link.py support/warp.py support/uninstall_plan.py presets/base.json; do
         [[ -n "${seen[$rel]:-}" ]] || { _error "发布清单缺少入口依赖: $rel"; return 1; }
     done
 }

@@ -27,4 +27,5 @@ support/warp.py
 support/uninstall_plan.py
 support/users.py
 support/traffic.py
+support/traffic_meter.py
 SHA256SUMS

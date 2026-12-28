@@ -10,8 +10,10 @@
 
 - 两版官方 Linux 核心的 [连接历史](https://github.com/SagerNet/sing-box/blob/v1.14.10/common/trafficcontrol/manager.go#L30) 上限均为 1,000 条。[清理回调](https://github.com/SagerNet/sing/blob/7151e5119da6/common/cleanup/cleanup.go#L59) 能提前清空历史。[事件队列](https://github.com/SagerNet/sing/blob/7151e5119da6/common/observable/subscriber.go#L14) 满时会跳过投递。全局总量无法判断哪个用户产生了缺口。
 - [V2Ray Stats](https://github.com/SagerNet/sing-box/blob/v1.14.10/experimental/v2rayapi/stats.go#L65) 需额外构建标记、独立 gRPC 监听，按用户名匹配。两个官方包均未包含。SSM API 只适用于实现 ManagedSSMServer 的入站。这里沿用管理器的回环地址、Bearer 鉴权及原有断流接口。
-- 核心在成功移除连接时复用关闭锁，将两个已有字节计数归入对应的入站和认证用户名。每次快照把在途字节加回副本并带回活跃 ID。每次关闭增加一次按键归并，单包转发路径不新增原子加法。关闭累计表独立于被清理的历史。条目上限为 65,536 对，超过限制将停止提供累计快照并报错，避免静默淘汰或无界增长。
-- 原生 SubscribeConnections 请求用私有字段 1001 选择累计模式，返回帧同号字段带有随机实例 ID、起始时间和完整读数。未请求时仍走原始路径。默认每秒采样，临近限额时为 50 毫秒，开关连接会在约 10 毫秒内合并唤醒。没有活跃连接和新关流时跳过表复制。若未来上游使用此字段，需先复核协议再适配新版本。
+- 核心在成功移除连接时复用关闭锁，将两个已有字节计数归入对应的入站和认证用户名。每次快照把在途字节加回副本，按需附带活跃连接 ID。每次关闭增加一次按键归并，单包转发路径不新增原子加法。关闭累计表独立于被清理的历史。条目上限为 65,536 对，超过限制将停止提供累计快照并报错，避免静默淘汰或无界增长。
+- 原生 SubscribeConnections 请求用私有字段 1001 选择累计模式，返回帧同号字段带有随机实例 ID、起始时间和完整读数。未请求时仍走原始路径。默认每秒采样，临近限额时为 50 毫秒。没有活跃连接和新关流时跳过表复制。
+- 仅当所有账户都启用且不限额时，监控同时请求字段 1002，省去断流用的活跃 ID。核心仍逐条合计在途字节，将开关连接的合并窗口从 10 毫秒放宽至 50 毫秒，短连接用量可能稍晚显示。订阅首帧和显式同步不等这个窗口。设置限额或停用账户后会重新订阅，取得包含 ID 的完整首帧，执行断流检查后再确认同步。
+- 旧扩展核心忽略字段 1002，仍发送完整 ID。旧监控未请求精简时，新扩展核心也保留完整响应。官方核心忽略两个私有字段，监控沿用连接事件。若未来上游使用这些字段，需先复核协议再适配新版本。
 - 监控只采纳登记过的入站和用户名。跨节点按账户合并，上、下行分别补差。读数和账期用量原子替换，重复读数收费为零。累计模式仅在内存中保留断流所需的活跃 ID。重连时不叠加关闭回放。单次快照和在途处理量随用户数及活跃连接数增长。
 
 ## 构建与回归
@@ -22,11 +24,11 @@
 v=1.14.10
 curl -fLsS "https://codeload.github.com/SagerNet/sing-box/tar.gz/refs/tags/v$v" -o "$v.tgz"
 bash extras/user-traffic/build.sh "$v" "$v.tgz" "$PWD/meter-core"
-SBD_TEST_USER_TOTALS=1 SBD_TEST_BIN="$PWD/meter-core" bash tests/contracts/users.sh
+SBD_TEST_USER_TOTALS=1 SBD_TEST_OMIT_ACTIVE=1 SBD_TEST_BIN="$PWD/meter-core" bash tests/contracts/users.sh
 python3 -IBS tests/properties/user_totals.py
 ~~~
 
-在上述用户测试中额外设置 `SBD_TEST_OFFICIAL_BIN=/path/to/official-sing-box`，可在同一份测试账本上依次运行扩展核心、官方核心、扩展核心。测试会核对版本 2 → 1 → 2 切换前后的用量、重启和重放去重，以及新实例在监控启动前产生的首笔流量。
+上述用户测试会在六条活跃连接上切换完整、精简、完整订阅，核对每次首帧的字节和 ID。验证只支持字段 1001 的旧扩展时，去掉 `SBD_TEST_OMIT_ACTIVE=1`。额外设置 `SBD_TEST_OFFICIAL_BIN=/path/to/official-sing-box`，可在同一份测试账本上依次运行扩展核心、官方核心、扩展核心。测试会核对版本 2 → 1 → 2 切换前后的用量、重启和重放去重，以及新实例在监控启动前产生的首笔流量。
 
 另测 1.15.0-beta.4 时使用独立输出路径，并为测试子进程设置 SBD_TEST_VERSION=1.15.0-beta.4。预发布版仅用于兼容性验证。若要单独做 Go 竞态检测，先在临时源码树应用 user-totals.patch，再将同目录下的 user_totals_test.go 复制到 common/trafficcontrol/，在源码树根目录运行以下命令。需要可用的 C 编译器。
 

@@ -20,7 +20,6 @@ group = reg["sharing"]
 guest, = set(group["users"]) - {"owner"}
 directory = root / "state/users"
 online = root / "run/users.online"
-sync = root / "run/users.sync"
 
 
 def wait_for(condition, timeout=8):
@@ -39,8 +38,9 @@ def update(**properties):
 
 
 def flush():
-    sync.touch()
-    wait_for(lambda: not sync.exists())
+    # 使用管理器实际的请求锁和四秒等待上限，避免测试放宽断流时序。
+    subprocess.run(["bash", "-c", 'SBD_ROOT=$1; . "$SBD_ROOT/app/lib/users.sh"; sbd_users_flush',
+                    "flush", root], check=True, timeout=8)
 
 
 def used():
@@ -176,7 +176,21 @@ with ExitStack() as stack:
     watcher = start(*args)
     wait_for(online.exists)
     assert used() == expected, used()
+    # 连接保持在线时在精简和完整快照间切换，原用量不变，已有连接仍要能断流。
+    update(limit=0)
+    assert used() == expected
+    if os.environ.get("SBD_TEST_USER_TOTALS") == "1":
+        from traffic_meter import subscribe, user_snapshot
+        names = {(node["inbound_tag"].encode(), guest.encode()): guest for node in reg["nodes"]}
+        for omit in (False, True, False):
+            with closing(subscribe(group["api"], False, omit)) as frames:
+                _, _, totals, live = user_snapshot(next(frames), True, names)
+                assert totals[guest] == expected[guest]
+                # 旧扩展忽略精简请求。指定新扩展时必须确认 ID 真的省去了。
+                counts = (0,) if os.environ.get("SBD_TEST_OMIT_ACTIVE") == "1" else (0, len(sessions))
+                assert len(live) in (counts if omit else (len(sessions),)), live
     update(limit=210098)
+    assert used() == expected
     sessions[1][0].sendall(b"!")
     for front, _ in sessions:
         closed(front)
@@ -200,6 +214,8 @@ with ExitStack() as stack:
     assert used()[guest] == [0, 0]
     time.sleep(0.4)
     restored, _ = connect(1, 16)
+    update(limit=0)
+    assert used()[guest] == [16, 2]
     update(enabled=False)
     closed(restored)
     assert used()[guest] == [16, 2]

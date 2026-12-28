@@ -105,7 +105,7 @@ import sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from users import account, blocked, period, quota, write, zone
-from traffic import Meter
+from traffic_meter import Meter
 directory = Path(sys.argv[2])
 write(directory / 'ledger.json', dict(version=1, totals={}, live={}, closed=[], reset={}))
 m = Meter(directory)
@@ -129,10 +129,10 @@ m.rollover()
 assert m.totals["owner"] == [0,0] and blocked(u, m.totals["owner"])
 m.group["api"] = {}
 m.live["active"] = ["owner", 100, 0]
-with patch("traffic.write", side_effect=OSError("disk full")), patch("traffic.disconnect") as close:
+with patch("traffic_meter.write", side_effect=OSError("disk full")), patch("traffic_meter.disconnect") as close:
     assert not m.enforce() and m.dirty
     close.assert_called_once_with({}, "active")
-with patch("traffic.disconnect"):
+with patch("traffic_meter.disconnect"):
     assert m.enforce() and not m.dirty and m.denied["owner"]
 PY
 }
@@ -143,7 +143,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from users import account, write, zone
-from traffic import Meter
+from traffic_meter import Meter
 from datetime import datetime
 
 directory = Path(sys.argv[2])
@@ -222,7 +222,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from users import account, write
-from traffic import FAST_INTERVAL, Meter, fields
+from traffic_meter import FAST_INTERVAL, Meter, fields
 
 assert dict(fields(FAST_INTERVAL)) == {1: 50_000_000}
 directory = Path(sys.argv[2])
@@ -233,7 +233,7 @@ u["nodes"]["n"] = True
 reg = dict(nodes=[dict(id="n", inbound_tag="tag", profile="vless_ws")],
            sharing=dict(day=1, zone="UTC", users=dict(owner=u), api={}))
 m.configure(reg)
-with patch("traffic.time.monotonic", return_value=10) as clock, patch("traffic.decode_events") as decode:
+with patch("traffic_meter.time.monotonic", return_value=10) as clock, patch("traffic_meter.decode_events") as decode:
     decode.return_value = [("a", (b"tag", b"n"), 1, 0, None)]
     m.events(b"", False)
     assert not m.fast()
@@ -247,7 +247,7 @@ with patch("traffic.time.monotonic", return_value=10) as clock, patch("traffic.d
     m.events(b"", False)
     assert m.fast() and not m.denied.get("owner")
     decode.return_value = [("a", None, 0, 1, None)]
-    with patch("traffic.disconnect") as close:
+    with patch("traffic_meter.disconnect") as close:
         m.events(b"", False)
         close.assert_called_once_with({}, "a")
     assert m.denied["owner"] and m.totals["owner"] == [4, 6]

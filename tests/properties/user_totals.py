@@ -1,13 +1,18 @@
 """生成按用户累计的快照，验证丢帧、重放、跨节点、断流及账期边界。"""
 import sys
 import tempfile
+import queue
+import threading
+import time
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 from random import Random
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
-from traffic import Meter, USER_TOTALS, fields
+from traffic import monitor
+from traffic_meter import Meter, OMIT_ACTIVE, USER_TOTALS, fields, subscribe
 from users import account, read, write
 
 
@@ -48,6 +53,7 @@ def invalid(data, first=True):
 
 
 assert dict(fields(USER_TOTALS)) == {1001: 1}
+assert dict(fields(USER_TOTALS + OMIT_ACTIVE)) == {1001: 1, 1002: 1}
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     write(directory / 'ledger.json', dict(version=1, totals={}, live={}, closed=[], reset={}))
@@ -58,6 +64,18 @@ with tempfile.TemporaryDirectory() as tmp:
     reg = dict(nodes=[dict(id=k, inbound_tag=k, profile='vless_ws') for k in ('a', 'b')],
                sharing=dict(day=1, zone='UTC', users=users, api={}))
     m = reload_meter()
+    assert m.omit_active
+    users[guest]['enabled'] = False
+    m.configure(reg)
+    assert not m.omit_active
+    users[guest]['enabled'] = True
+    users[guest]['limit'] = 1
+    m.configure(reg)
+    m.check_quota(guest)
+    assert m.fast() and not m.omit_active
+    users[guest]['limit'] = 0
+    m.configure(reg)
+    assert m.omit_active and not m.fast()
     rng = Random(18029)
     reads = [[0, 0] for _ in range(4)]
     for i in range(1200):
@@ -98,13 +116,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert m.totals['owner'] == [before[0] + 40, before[1] + 10]
     users['owner'].update(reset='next', limit=5)
     m.configure(reg)
+    assert not m.omit_active
     assert m.save()
     m = reload_meter()
     ident = b'11111111-1111-1111-1111-111111111111'
-    with patch('traffic.disconnect') as close:
+    with patch('traffic_meter.disconnect') as close:
         m.receive(snapshot(row(b'a', b'a', 43, 12, ident), epoch=2, first=False), False)
         close.assert_called_once_with({}, ident.decode())
     assert m.totals['owner'] == [3, 2] and m.save()
+    # 读数不变时，仍需用新 ID 断流。旧补丁核心也可能在精简请求中返回 ID。
+    other = b'22222222-2222-2222-2222-222222222222'
+    with patch('traffic_meter.disconnect') as close:
+        m.receive(snapshot(row(b'a', b'a', 43, 12, other), epoch=2, first=False), False)
+        close.assert_called_once_with({}, other.decode())
+    invalid(snapshot(row(b'a', b'a', 44, 12, ident), row(b'b', b'b', 0, 0, ident), epoch=2))
+    invalid(snapshot(row(b'a', b'a', 44, 12, b'bad'), epoch=2))
+    assert m.totals['owner'] == [3, 2]
     saved = read(m.path)
     assert saved['version'] == 2 and not saved['live'] and not saved['closed']
     # 残缺或混用的游标不能触发再次全量收费，也不能以清零掩盖错误。
@@ -126,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
     write(m.path, saved)
     # 强杀 / 写盘失败后用同一帧从旧游标恢复。
     m.receive(snapshot(row(b'a', b'a', 50, 20), epoch=2), True)
-    with patch('traffic.write', side_effect=OSError('disk full')):
+    with patch('traffic_meter.write', side_effect=OSError('disk full')):
         assert not m.save()
     m = reload_meter()
     m.receive(snapshot(row(b'a', b'a', 50, 20), epoch=2), True)
@@ -184,4 +211,70 @@ with tempfile.TemporaryDirectory() as tmp:
     for count in (100, 101):
         m.receive(snapshot(row(b'a', b'a', count, count), started=m.legacy_saved+1), True)
     assert m.totals['owner'] == [105, 109]
+
+
+# 读线程卡在已满的队列时，切换订阅不能等待五秒 put 超时。
+full = threading.Event()
+
+
+class TestQueue(queue.Queue):
+    def put(self, *args, **kwargs):
+        if self.full():
+            full.set()
+        return super().put(*args, **kwargs)
+
+
+with patch('traffic_meter.queue.Queue', TestQueue), \
+        patch('traffic_meter.request', return_value=(Mock(), None)), \
+        patch('traffic_meter.frame', return_value=b'frame'):
+    with closing(subscribe({}, False, True)) as frames:
+        next(frames)
+        next(frames)
+        assert full.wait(2)
+        then = time.monotonic()
+    assert time.monotonic() - then < 2
+
+
+# 精简首帧返回前，原同步请求超时，管理器发起停用。必须重新订阅并断流后才确认。
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    directory = root / 'state/users'
+    directory.mkdir(parents=True)
+    (root / 'run').mkdir()
+    sync = root / 'run/users.sync'
+    registry = root / 'state/registry.json'
+    users['owner'].update(enabled=True, limit=0, reset='')
+    write(registry, reg)
+    write(directory / 'ledger.json', dict(version=1, totals={}, live={}, closed=[], reset={}))
+    sync.touch()
+    modes = []
+
+    class Done(Exception):
+        pass
+
+    def stream(api, fast, omit):
+        modes.append(omit)
+        assert sync.exists() and len(modes) <= 2
+        if omit:
+            sync.rename(sync.with_suffix('.expired'))
+            users['owner']['enabled'] = False
+            write(registry, reg)
+            sync.touch()
+            yield snapshot(row(b'a', b'a', 19, 7))
+            raise AssertionError('旧订阅误确认新请求')
+        yield snapshot(row(b'a', b'a', 19, 7, ident))
+        assert not sync.exists()
+        raise Done
+
+    def close(api, connection):
+        assert connection == ident.decode() and sync.exists()
+
+    with patch('traffic.subscribe', stream), patch('traffic_meter.disconnect', side_effect=close) as cut:
+        try:
+            monitor(root)
+        except Done:
+            pass
+        assert modes == [True, False] and cut.call_count == 1
+    assert read(directory / 'ledger.json')['totals']['owner'] == [19, 7]
+
 print('user-totals ok')

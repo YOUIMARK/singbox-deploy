@@ -23,7 +23,8 @@ sbd_users_stage() {
 
 sbd_users_flush() {
     local i request="$SBD_ROOT/run/users.sync"
-    : > "$request" || return 1
+    # 与监控核对、删除请求互斥。只锁创建过程，等待首帧时必须释放。
+    ( flock 9 && : > "$request" ) 9< "$SBD_ROOT/run" || return 1
     for ((i=0; i<40; i++)); do
         sleep 0.1
         [[ -e "$request" ]] || return 0
