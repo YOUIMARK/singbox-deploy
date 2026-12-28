@@ -221,12 +221,14 @@ sbd_share_hysteria2() {
     sbd_share_emit "$node" hysteria2 "$query"
 }
 
+# 校验登记并返回同一份登记中的有序 ID，避免再次读到不同的数据。
 sbd_export_metadata_check() {
-    jq -e '
+    jq -ser '
+        select(length==1) | .[0] |
         def text: type=="string" and length>0;
-        .format==1 and (.nodes|type=="array") and
+        select(.format==1 and (.nodes|type=="array") and
         all(.nodes[];
-            (.id|text and test("^[A-Za-z][A-Za-z0-9_.-]{0,63}$") and .!="schema" and .!="links") and (.name|text) and
+            (.id|text and test("^[A-Za-z][A-Za-z0-9_.-]{0,63}\\z") and .!="schema" and .!="links") and (.name|text) and
             (.profile|text) and (.inbound_tag|text) and (.client|type=="object") and
             (.client.type|text) and (.client.server|text) and
             (if .client.type=="anytls" or .client.type=="hysteria2" or .client.type=="shadowsocks" then (.client.password|text)
@@ -234,105 +236,115 @@ sbd_export_metadata_check() {
             (if .client.type=="shadowsocks" then (.client.method|text) else true end) and
             (.client.server_port|type=="number" and floor==. and .>=1 and .<=65535)) and
         ([.nodes[].id]|length== (unique|length)) and
-        ([.nodes[].inbound_tag]|length== (unique|length))
-    ' "$1" >/dev/null 2>&1 || { _error '节点元数据缺失、重复或无效，保留旧输出'; return 1; }
+        ([.nodes[].inbound_tag]|length== (unique|length))) |
+        [.nodes[].id] | join("\n")
+    ' "$1" 2>/dev/null || { _error '节点元数据缺失、重复或无效，保留旧输出'; return 1; }
 }
 
-# 从当前 config.json 同步指定节点（未指定则全部），只重写对应导出。
+# 单节点修改和删除只沿用仍在登记里的普通文件，不复制旧清单或外部链接。
+sbd_export_keep() {
+    local path="$1" next="$2"
+    [[ -f "$path" && ! -L "$path" ]] || return 0
+    cp -p -- "$path" "$next/" || { _error "复制现有导出失败: $path"; return 1; }
+}
+
+sbd_export_uri_valid() {
+    [[ "$1" = *://* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+
+# 按登记顺序汇总。定点修改不因其他节点缺文件而失败，查看全部时则要求完整。
+sbd_export_collect() {
+    local dir="$1" ids="$2" mode="$3" id path
+    local -a lines
+    while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        path="$dir/$id.txt"
+        if [[ -f "$path" && ! -L "$path" ]] && mapfile -t lines < "$path" &&
+            (( ${#lines[@]} == 1 )) && sbd_export_uri_valid "${lines[0]}"; then
+            printf '%s\n' "${lines[0]}" || return 1
+        elif [[ "$mode" = complete ]]; then
+            return 1
+        fi
+    done <<< "$ids"
+}
+
+# 不指定目标时全部重建，指定 ID 时仅同步该节点，删除后用 --prune 只保留剩余导出。
 sbd_export_rebuild() {
     local stage="$1" target="${2:-}" next="$1/exports-next" work="$1/export-work"
-    local id name outbound uri content
-    sbd_export_metadata_check "$stage/registry.json" || return 1
-    if [[ -n "$target" ]]; then
+    local id ids name content uri node="$1/sync-node.json"
+    ids=$(sbd_export_metadata_check "$stage/registry.json") || return 1
+    if [[ -n "$target" && "$target" != --prune ]]; then
         jq -e --arg id "$target" 'any(.nodes[];.id==$id)' "$stage/registry.json" >/dev/null ||
             { _error '重建目标节点未登记'; return 1; }
     fi
-    [[ ! -e "$next" && ! -e "$work" ]] || { _error '导出候选位置被占用'; return 1; }
     mkdir -m 700 -- "$next" "$work" || { _error '创建导出候选失败'; return 1; }
-    if [[ -n "$target" ]]; then
-        if [[ -d "$stage/exports" ]]; then
-            cp -a -- "$stage/exports/." "$next/" || { _error '复制现有导出失败'; return 1; }
-        fi
-        sbd_export_prune "$stage" "$next" || return 1
+    if [[ "$target" = --prune ]]; then
+        sbd_export_keep "$stage/exports/schema.json" "$next" || return 1
     fi
-    : > "$next/links.txt" || { _error '创建分享清单失败'; return 1; }
-    jq -r '.nodes[].id' "$stage/registry.json" > "$work/ids" || { _error '读取节点列表失败'; return 1; }
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
-        if [[ -z "$target" || "$target" = "$id" ]]; then
-            sbd_entry_sync "$stage" "$id" || return 1
-            jq --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json" > "$work/node.json" || { _error '读取节点资料失败'; return 1; }
-            name=$(jq -er '.name' "$work/node.json") || return 1
-            outbound=$(jq '.client + {tag:.id}' "$work/node.json") || return 1
-            content=$(jq -n --slurpfile outbound <(printf '%s' "$outbound") --arg id "$id" '{log:{level:"warn"},dns:{servers:[{type:"local",tag:"system"}],final:"system"},outbounds:$outbound,route:{final:$id,default_domain_resolver:"system"}}') || return 1
-            sbd_record_write "$work/config.json" "$content" || return 1
-            sbd_prepare_config "$work" || { _error "客户端配置检查失败: $id"; return 1; }
-            uri=$(sbd_share_build "$work/node.json") || return 1
-            [[ -n "$uri" && "$uri" != *$'\n'* && "$uri" = *://* ]] || { _error '分享适配器没有生成单行 URI，保留旧输出'; return 1; }
-            if ! cp -- "$work/config.json" "$next/$id.json" || ! cp -- "$work/schema.json" "$next/schema.json" ||
-                ! printf '%s\n' "$uri" > "$next/$id.txt"; then
-                _error "写入节点导出失败: $name"; return 1
-            fi
+        if [[ -n "$target" && "$target" != "$id" ]]; then
+            sbd_export_keep "$stage/exports/$id.json" "$next" || return 1
+            sbd_export_keep "$stage/exports/$id.txt" "$next" || return 1
+            continue
         fi
-    done < "$work/ids"
-    while IFS= read -r id; do
-        [[ -n "$id" && -s "$next/$id.txt" ]] || continue
-        cat -- "$next/$id.txt" >> "$next/links.txt" || { _error '重建分享清单失败'; return 1; }
-    done < "$work/ids"
+        sbd_entry_sync "$stage" "$id" || return 1
+        name=$(jq -er '.name' "$node") || return 1
+        content=$(jq '{log:{level:"warn"},dns:{servers:[{type:"local",tag:"system"}],final:"system"},
+            outbounds:[.client + {tag:.id}],route:{final:.id,default_domain_resolver:"system"}}' "$node") || return 1
+        sbd_record_write "$work/config.json" "$content" || return 1
+        sbd_prepare_config "$work" || { _error "客户端配置检查失败: $id"; return 1; }
+        uri=$(sbd_share_build "$node") || return 1
+        sbd_export_uri_valid "$uri" || { _error '分享适配器没有生成单行 URI，保留旧输出'; return 1; }
+        if ! cp -- "$work/config.json" "$next/$id.json" || ! cp -- "$work/schema.json" "$next/schema.json" ||
+            ! printf '%s\n' "$uri" > "$next/$id.txt"; then
+            _error "写入节点导出失败: $name"; return 1
+        fi
+    done <<< "$ids"
+    sbd_export_collect "$next" "$ids" available > "$next/links.txt" || { _error '重建分享清单失败'; return 1; }
     rm -rf -- "$stage/exports" || { _error '替换暂存导出失败'; return 1; }
     mv -- "$next" "$stage/exports" || { _error '发布暂存导出失败'; return 1; }
 }
 
-# 删除节点只清理该节点的派生输出并刷新分享清单，不重验其余节点的服务端事实。
-sbd_export_delete_cleanup() {
-    local stage="$1" next id
-    sbd_export_metadata_check "$stage/registry.json" || return 1
-    next=$(mktemp -d "$stage/exports.XXXXXXXX") || { _error '创建暂存导出目录失败'; return 1; }
-    if [[ -d "$stage/exports" ]]; then
-        cp -a -- "$stage/exports/." "$next/" || { _error '复制现有导出失败'; return 1; }
+sbd_export_links() {
+    local path="$SBD_EXPORTS/links.txt" ids links
+    [[ -f "$path" && ! -L "$path" && -s "$path" ]] || { _error '分享清单缺失或为空，请输入 r 重建'; return 1; }
+    ids=$(sbd_export_metadata_check "$SBD_REGISTRY") || return 1
+    if ! links=$(sbd_export_collect "$SBD_EXPORTS" "$ids" complete) ||
+        [[ -z "$links" ]] || ! cmp -s -- "$path" - <<< "$links"; then
+        _error '分享清单不完整或与节点不一致，请输入 r 重建'
+        return 1
     fi
-    sbd_export_prune "$stage" "$next" || return 1
-    : > "$next/links.txt" || { _error '清空分享清单失败'; return 1; }
-    while IFS= read -r id; do
-        [[ -n "$id" && -s "$next/$id.txt" ]] || continue
-        cat -- "$next/$id.txt" >> "$next/links.txt" || { _error '重建分享清单失败'; return 1; }
-    done < <(jq -r '.nodes[].id' "$stage/registry.json") || return 1
-    rm -rf -- "$stage/exports" || { _error '替换暂存导出失败'; return 1; }
-    mv -- "$next" "$stage/exports" || { _error '发布暂存导出失败'; return 1; }
-}
-
-# exports 只保留当前登记节点的派生文件；删除节点的旧链接不能继续残留。
-sbd_export_prune() {
-    local stage="$1" next="$2" path name id
-    while IFS= read -r -d '' path; do
-        name=$(basename -- "$path") || return 1
-        case "$name" in
-            links.txt|schema.json) ;;
-            *.json|*.txt)
-                id="${name%.*}"
-                [[ "$name" = "$id.json" || "$name" = "$id.txt" ]] || { rm -f -- "$path"; continue; }
-                jq -e --arg id "$id" '.nodes[]|select(.id==$id)' "$stage/registry.json" >/dev/null 2>&1 || rm -f -- "$path" ;;
-            *) rm -f -- "$path" ;;
-        esac
-    done < <(find "$next" -maxdepth 1 -type f -print0)
+    sbd_info '以下是已提交的全部分享链接，含凭据'
+    printf '%s\n' "$links"
 }
 
 sbd_export_node() {
-    local id="$1" kind="$2" display="${3:-normal}" node path metadata
+    local id="$1" kind="$2" display="${3:-normal}" metadata path uri rc=0
     [[ "$id" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,63}$ && "$id" != schema && "$id" != links ]] || { _error '无效的节点资料 ID'; return 1; }
-    node=$(jq -ce --arg id "$id" '[.nodes[]?|select(.id==$id)]|select(length==1)|.[0]' "$SBD_REGISTRY") || { _error '该节点登记已不存在或重复，不显示其他节点资料'; return 1; }
-    metadata=$(jq -n --slurpfile node <(printf '%s' "$node") '{format:1,nodes:$node}') || return 1
-    sbd_export_metadata_check /dev/stdin <<< "$metadata" || return 1
-    case "$kind" in link) path="$SBD_EXPORTS/$id.txt" ;; json) path="$SBD_EXPORTS/$id.json" ;; *) _error '未知节点资料类型'; return 1 ;; esac
-    [[ -s "$path" ]] || { _error "该节点尚无可读取的已提交导出: $path"; return 1; }
-    if [[ "$display" != inline ]]; then printf '节点: %s (%s)\n' "$(jq -r .name <<< "$node")" "$id"; fi
-    if [[ "$kind" = link ]]; then
+    metadata=$(jq -ce --arg id "$id" '{format:1,nodes:[.nodes[]?|select(.id==$id)]} | select(.nodes|length==1)' "$SBD_REGISTRY") ||
+        { _error '该节点登记已不存在或重复，不显示其他节点资料'; return 1; }
+    sbd_export_metadata_check /dev/stdin <<< "$metadata" >/dev/null || return 1
+    case "$kind" in link|json|both) ;; *) _error '未知节点资料类型'; return 1 ;; esac
+    if [[ "$display" != inline ]]; then printf '节点: %s (%s)\n' "$(jq -r '.nodes[0].name' <<< "$metadata")" "$id"; fi
+    if [[ "$kind" != link ]]; then
+        path="$SBD_EXPORTS/$id.json"
+        if [[ -f "$path" && ! -L "$path" && -s "$path" ]]; then
+            [[ "$display" != inline ]] || printf '  '
+            printf '客户端 JSON: %s\n' "$path"
+        else
+            _error "该节点尚无可读取的已提交导出: $path"
+            rc=1
+        fi
+    fi
+    if [[ "$kind" != json ]]; then
+        path="$SBD_EXPORTS/$id.txt"
+        uri=$(sbd_export_collect "$SBD_EXPORTS" "$id" complete) ||
+            { _error "该节点尚无可读取的已提交导出: $path"; return 1; }
         if [[ "$display" = inline ]]; then
             printf '  '; sbd_ui_tint 36 '分享链接: '
         else sbd_info '以下是已提交的分享链接，含凭据；未实时重建，也不代表连通已验证'; fi
-        cat -- "$path" || { _error '读取该节点分享链接失败'; return 1; }
-    else
-        if [[ "$display" = inline ]]; then printf '  客户端 JSON: %s\n' "$path"
-        else printf '客户端 JSON: %s\n' "$path"; fi
+        printf '%s\n' "$uri" || return 1
     fi
+    return "$rc"
 }

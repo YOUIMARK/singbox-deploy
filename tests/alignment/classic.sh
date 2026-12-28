@@ -19,6 +19,25 @@ ss_edit() {
     t_run 1 sbd_apply sbd_entry_change "$NODE_ID" password bad
     t_entry_unchanged
 }
+ss_rebuild_single_user_only() {
+    local key user spec
+    t_seed
+    key=$(openssl rand -base64 32) && user=$(openssl rand -base64 32) || exit 1
+    spec=$(jq --arg key "$key" '.method="2022-blake3-aes-256-gcm" | .password=$key' "$ROOT/tests/fixtures/entry-shadowsocks.json") || exit 1
+    t_run 0 sbd_apply sbd_entry_create "$spec"
+    t_patch_config --arg user "$user" '.inbounds[0].users=[{name:"extra",password:$user}]'
+    t_run 0 sbd_check_config
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" 'Shadowsocks 多用户或中转'
+    t_entry_unchanged
+    t_patch_config --arg user "$user" '.inbounds[0] |= (del(.users) | .destinations=[{name:"relay",server:"192.0.2.1",server_port:443,password:$user}])'
+    t_run 0 sbd_check_config
+    t_entry_save
+    t_run 1 sbd_apply sbd_export_rebuild
+    t_contains "$CASE_TMP/output" 'Shadowsocks 多用户或中转'
+    t_entry_unchanged
+}
 listen_tag_follows() {
     t_seed
     t_entry_add vless_reality
@@ -103,10 +122,11 @@ rebuild_syncs_manual_change() {
     t_seed
     t_entry_add vmess_ws
     local id="$NODE_ID"
-    t_patch_config '.inbounds[0].users[0].uuid="69e480fd-5918-468c-b730-7c7b8fa81b8b" | .inbounds[0].transport.path="/changed"'
+    t_patch_config '.inbounds[0].users[0].uuid="69e480fd-5918-468c-b730-7c7b8fa81b8b" | .inbounds[0].transport.path="/changed" | .inbounds[0].listen_port=22505'
     t_run 0 sbd_apply sbd_export_rebuild
     t_assert '重建同步手工 UUID' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.uuid=="69e480fd-5918-468c-b730-7c7b8fa81b8b"' "$SBD_REGISTRY"
     t_assert '重建同步手工 WS 路径' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.transport.path=="/changed"' "$SBD_REGISTRY"
+    t_assert '手改监听端口后只同步 CDN 回源端口' jq -e '.nodes[0]|.ingress.origin_port==22505 and .client.server_port==443' "$SBD_REGISTRY"
     t_assert '导出的客户端 JSON 使用新路径' jq -e '.outbounds[0].transport.path=="/changed"' "$SBD_EXPORTS/$id.json"
     t_run 0 t_classic_uri
 }
@@ -152,6 +172,7 @@ preserve_ws() {
     t_run 0 t_classic_uri
 }
 t_case 'SS 算法/网络/密钥/监听事务和错误保留' ss_edit
+t_case 'SS2022 多用户与中转拒绝单用户导出并保留原文件' ss_rebuild_single_user_only
 t_case '监听端口变更同步 inbound tag 与存活引用' listen_tag_follows
 t_case '监听端口新 tag 冲突追加序号' listen_tag_collision
 t_case 'CDN 节点改回源端口保留前端分享端口' cdn_listen_keeps_frontend_port

@@ -508,13 +508,21 @@ sbd_entry_create_classic() {
 
 # 以当前 config.json 为服务端事实，刷新单个节点的客户端资料与分享数据。
 sbd_entry_sync() {
-    local stage="$1" id="$2" node tag server port facts
+    local stage="$1" id="$2" node="$1/entry-node.json" tag facts
     sbd_entry_lookup "$stage" "$id" || return 1
-    node="$stage/entry-node.json"
     tag=$(sbd_entry_text "$node" .inbound_tag inbound标识) || return 1
-    server=$(jq -r '.client.server' "$node") && port=$(jq -r '.client.server_port' "$node") || return 1
-    facts=$(jq -n --arg name "$(jq -r '.name' "$node")" --arg server "$server" --argjson port "$port" --arg server_name "$(jq -r '.client.tls.server_name // empty' "$node")" --arg trust "$(jq -r '.tls_source.trust // "system"' "$node")" --arg short "$(jq -r '.client.tls.reality.short_id // empty' "$node")" --argjson cdn "$(jq -c '.ingress // {}' "$node")" --argjson options "$(jq -c '{up_mbps: (.client.up_mbps // null), down_mbps: (.client.down_mbps // null)}' "$node")" --argjson utls "$(jq -c '.client.tls.utls // {}' "$node")" --argjson ports "$(jq -c '.client.server_ports // []' "$node")" --arg reality_mode "$(jq -r '.reality_mode // "direct"' "$node")" --arg tunnel_tag "$(jq -r '.tunnel_tag // empty' "$node")" --argjson tunnel_port "$(jq -c '.tunnel_port // null' "$node")" \
-        '{name:$name,server:$server,server_port:$port,server_name:$server_name,trust:$trust,short_id:$short,cdn:$cdn,client_options:($options|with_entries(select(.value!=null))),utls:$utls,server_ports:$ports,reality_mode:$reality_mode,tunnel_tag:$tunnel_tag,tunnel_port:$tunnel_port}') || return 1
+    jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/sync-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
+    # 直连分享端口与 CDN 回源端口均取当前监听值，只有 CDN 前端端口由登记提供。
+    facts=$(jq -c --slurpfile inbound "$stage/sync-inbound.json" '
+        $inbound[0] as $in | {
+            name, server:.client.server,
+            server_port:(if $in.transport.type=="ws" then .client.server_port else $in.listen_port end),
+            cdn:(.ingress + {origin_port:$in.listen_port}),
+            server_name:(.client.tls.server_name // ""), trust:(.tls_source.trust // "system"),
+            short_id:(.client.tls.reality.short_id // ""), utls:(.client.tls.utls // {}),
+            client_options:(.client | {up_mbps,down_mbps} | with_entries(select(.value!=null))),
+            server_ports:(.client.server_ports // []), reality_mode, tunnel_tag, tunnel_port
+        }' "$node") || return 1
     sbd_entry_sync_apply "$stage" "$tag" "$facts" "$id"
 }
 
@@ -633,10 +641,7 @@ sbd_entry_change() {
                 (if .dns?.rules? != null then .dns.rules |= rename_inbound($tag; $new_tag) else . end)
             ' "$stage/config.json") || return 1
             sbd_record_write "$stage/config.json" "$content" || return 1
-            content=$(jq --arg new_tag "$new_tag" --argjson port "$source" '
-                .inbound_tag=$new_tag |
-                (if .ingress?.type=="cdn" then .ingress.origin_port=$port else .client.server_port=$port end)
-            ' "$stage/entry-node.json") || return 1 ;;
+            content=$(jq --arg new_tag "$new_tag" '.inbound_tag=$new_tag' "$stage/entry-node.json") || return 1 ;;
         hy2_hops)
             [[ "$profile" = hysteria2 ]] || { _error '此节点不是 Hysteria2'; return 1; }
             jq -e '.server_ports as $ports | ($ports|type=="array") and
@@ -778,7 +783,7 @@ sbd_entry_change() {
             sbd_record_write "$stage/config.json" "$content" || return 1
             content=$(jq --arg id "$id" '.nodes |= map(select(.id!=$id))' "$stage/registry.json") || return 1
             sbd_record_write "$stage/registry.json" "$content" || return 1
-            sbd_export_delete_cleanup "$stage"
+            sbd_export_rebuild "$stage" --prune
             return $?
             ;;
         *) _error '未知节点操作'; return 1 ;;
@@ -1696,9 +1701,10 @@ sbd_entry_change_prompt() {
 
 sbd_entries_list() {
     local values count index row reply page id hint label invalid
-    values=$(jq -c '.nodes | if type=="array" then . else error("nodes must be an array") end' "$SBD_REGISTRY") || { _error '读取节点列表失败'; return 1; }
-    count=$(jq -er 'length' <<< "$values") || { _error '读取节点列表失败'; return 1; }
     while true; do
+        # 重建可能同步端口和配置档，列表与编号都使用最新登记。
+        values=$(jq -c '.nodes | if type=="array" then . else error("nodes must be an array") end' "$SBD_REGISTRY") || { _error '读取节点列表失败'; return 1; }
+        count=$(jq -er 'length' <<< "$values") || { _error '读取节点列表失败'; return 1; }
         sbd_ui_begin '查看节点'
         page="$SBD_UI_PAGE"
         index=0
@@ -1712,11 +1718,11 @@ sbd_entries_list() {
             done
         fi
         printf '\n'
-        sbd_ui_rows '[r] 重新生成全部节点链接与配置'
+        sbd_ui_rows '[a] 查看全部节点链接（含凭据）' '[r] 重新生成全部节点链接与配置'
         if (( count == 0 )); then
-            hint='输入 r 重建，0 返回'; label='请选择'; invalid='请输入 0 或 r/R/re/RE'
+            hint='暂无可查看的链接，输入 r 重建，0 返回'; label='请选择'; invalid='请输入 0、a 或 r/R/re/RE'
         else
-            hint='查看某节点分享链接?'; label='输入编号(0 返回)'; invalid='请输入 0、r/R/re/RE 或列表编号'
+            hint='查看某节点分享链接?'; label='输入编号(0 返回)'; invalid='请输入 0、a、r/R/re/RE 或列表编号'
         fi
         while true; do
             printf '\n  %s\n' "$hint"
@@ -1724,7 +1730,7 @@ sbd_entries_list() {
             sbd_read_optional "$label" || return 0
             reply="$SBD_REPLY"
             case "$reply" in
-                r|R|re|RE) break ;;
+                a|A|r|R|re|RE) break ;;
             esac
             if index=$(sbd_integer "$reply" 0 "$count"); then
                 (( index == 0 )) && return 0
@@ -1733,6 +1739,14 @@ sbd_entries_list() {
             _error "$invalid"
         done
         case "$reply" in
+            a|A)
+                if (( count == 0 )); then
+                    sbd_info '暂无节点链接'
+                else
+                    sbd_export_links || return 1
+                fi
+                sbd_ui_pause "$page"
+                continue ;;
             r|R|re|RE)
                 sbd_read_required '重建将替换旧派生输出，输入 y 确认，其他输入取消' || return 0
                 if [[ "$SBD_REPLY" = y ]]; then
@@ -1743,8 +1757,7 @@ sbd_entries_list() {
                 continue ;;
         esac
         id=$(jq -r --argjson index "$((index - 1))" '.[$index].id' <<< "$values") || { _error '读取节点列表失败'; return 1; }
-        sbd_export_node "$id" json inline || return 1
-        sbd_export_node "$id" link inline || return 1
+        sbd_export_node "$id" both inline || return 1
         sbd_ui_pause "$page"
     done
 }
@@ -1752,9 +1765,7 @@ sbd_entries_list() {
 sbd_entry_sync_apply() {
     local stage="$1" tag="$2" facts="$3" id="$4" content profile inbound client source share='{}' name server port cert key public short trust cid provider actual_type transport ports current
     sbd_record_write "$stage/sync-facts.json" "$facts" || return 1
-    jq -ce --arg tag "$tag" '[.inbounds[]?|select(.tag==$tag)]|select(length==1)|.[0]' "$stage/config.json" > "$stage/sync-inbound.json" || { _error '当前配置中找不到该节点唯一的 inbound'; return 1; }
     inbound=$(cat "$stage/sync-inbound.json") || return 1
-    jq -e --arg id "$id" --arg tag "$tag" '[.nodes[]|select(.id==$id and .inbound_tag==$tag)]|length==1' "$stage/registry.json" >/dev/null || { _error '同步须保持节点 ID 和 inbound 关联'; return 1; }
     actual_type=$(jq -r .type <<< "$inbound") && transport=$(jq -r '.transport.type // "tcp"' <<< "$inbound") || return 1
     case "$actual_type:$transport:$(jq -r '.tls.reality.enabled // false' <<< "$inbound")" in
         shadowsocks:tcp:false) profile=shadowsocks ;;
@@ -1766,7 +1777,10 @@ sbd_entry_sync_apply() {
         hysteria2:tcp:false) profile=hysteria2 ;;
         *) _error '此原生组合不在七档可完整导出的托管范围'; return 1 ;;
     esac
-    if [[ "$profile" != shadowsocks ]]; then
+    if [[ "$profile" = shadowsocks ]]; then
+        jq -e '(.users // []) == [] and (.destinations // []) == []' "$stage/sync-inbound.json" >/dev/null ||
+            { _error "Shadowsocks 多用户或中转配置无法导出为单用户链接: $tag"; return 1; }
+    else
         jq -e '(.tls // {}) | ((.client_authentication // "no")=="no" and ((.ech.enabled // false)|not))' "$stage/sync-inbound.json" >/dev/null ||
             { _error '此节点附带未登记的 TLS 客户端认证或 ECH，无法完整重建客户端资料'; return 1; }
     fi
@@ -1870,6 +1884,6 @@ sbd_entry_sync_apply() {
         (if $source.kind=="cdn" then {ingress:{type:"cdn",host:$facts.cdn.host,origin_port:$facts.cdn.origin_port}} else {} end) +
         (if $facts.reality_mode=="tunnel" then {reality_mode:"tunnel",tunnel_tag:$facts.tunnel_tag,tunnel_port:$facts.tunnel_port} else {} end)') || return 1
     sbd_record_write "$stage/sync-node.json" "$content" || return 1
-    content=$(jq --arg id "$id" --slurpfile node "$stage/sync-node.json" '.nodes=([.nodes[]|select(.id!=$id)]+$node)' "$stage/registry.json") || return 1
+    content=$(jq --arg id "$id" --slurpfile node "$stage/sync-node.json" '(.nodes[] | select(.id==$id))=$node[0]' "$stage/registry.json") || return 1
     sbd_record_write "$stage/registry.json" "$content"
 }

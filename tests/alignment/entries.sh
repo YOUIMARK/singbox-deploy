@@ -12,7 +12,7 @@ edit_identity() {
     t_run 0 sbd_apply sbd_entry_change "$id" password 'new@:/?# &+密码'
     t_run 0 sbd_apply sbd_entry_change "$id" external '{"server":"198.51.100.10"}'
     t_assert '改名/密码/对外地址不改变稳定 ID' test "$(jq -r '.nodes[0].id' "$SBD_REGISTRY")" = "$id"
-    t_assert '对外地址与分享端口分开维护' jq -e '.nodes[0].client.server=="198.51.100.10" and .nodes[0].client.server_port==29501' "$SBD_REGISTRY"
+    t_assert '修改对外地址不改变跟随监听的分享端口' jq -e '.nodes[0].client.server=="198.51.100.10" and .nodes[0].client.server_port==19501' "$SBD_REGISTRY"
     t_run 0 sbd_apply sbd_entry_change "$id" listen '{"listen":"127.0.0.1","listen_port":19607}'
     t_assert '改本地监听同步分享端口' jq -e '.nodes[0].client.server_port==19607' "$SBD_REGISTRY"
     t_assert '密码同步原生用户' jq -e '.inbounds[0].users[0].password=="new@:/?# &+密码" and .inbounds[0].listen_port==19607' "$SBD_CONFIG"
@@ -125,6 +125,19 @@ rebuild_after_manual_change() {
     t_assert '重建同步手工配置' jq -e '.nodes[0].client.password=="manual-change"' "$SBD_REGISTRY"
     t_assert '分享链接使用同步后的凭据' grep -Fq 'manual-change' "$SBD_EXPORTS/$id.txt"
     t_assert '重建后导出可读' test -s "$SBD_EXPORTS/$id.txt"
+}
+rebuild_manual_port() {
+    t_seed
+    t_entry_add anytls
+    t_patch_config '.inbounds[0].listen_port=22501'
+    t_run 0 sbd_dispatch 16
+    t_run 0 sbd_dispatch 2 <<< $'r\ny\n0\n'
+    t_contains "$CASE_TMP/output" '导出已重建'
+    t_contains "$CASE_TMP/output" '2001:db8::10:22501'
+    t_assert '重建后登记与客户端均使用当前监听端口' jq -e --slurpfile client "$SBD_EXPORTS/$NODE_ID.json" \
+        '.nodes[0].client.server_port==22501 and $client[0].outbounds[0].server_port==22501' "$SBD_REGISTRY"
+    t_contains "$SBD_EXPORTS/links.txt" '[2001:db8::10]:22501?'
+    t_run 0 t_entry_uri anytls
 }
 rebuild_ws_keeps_utls() {
     t_seed
@@ -345,6 +358,7 @@ t_case '无关节点 TLS 漂移不阻塞删除' delete_with_unrelated_tls_drift
 t_case '目标节点 TLS 漂移仍可直接删除' delete_tls_drifted_target
 t_case '登记 inbound 缺失时拒绝删除' delete_missing_tag
 t_case '重建同步手工配置并刷新分享链接' rebuild_after_manual_change
+t_case '手改直连端口后菜单重建同步登记、列表、JSON 和分享链接' rebuild_manual_port
 t_case '重建同步 CDN WS 路径并保留 uTLS' rebuild_ws_keeps_utls
 t_case '重建同步 Hysteria2 凭据并保留端口跳跃' rebuild_hy2_keeps_ports
 t_case '手工改配置后仍可删除节点' delete_after_manual_change
