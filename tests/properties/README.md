@@ -33,6 +33,8 @@ python3 -I tests/properties/policy_invariants.py
 
 两个脚本与多选、预设、URL 和导出属性由 `bash tests/contracts/properties.sh` 纳入轻量测试。批量登记枚举 3 个 tag 的全部 27 种初始归属与长度 0–4 的全部 121 种输入。全局解析检查 6 种参数组合和 24 种顺序。混合批次的真实事务回滚及流量重放分别在 `tests/contracts/rules.sh` 和 `tests/contracts/users.sh` 中执行。
 
+`user_totals.py` 用固定种子组合双节点、双用户的 1,200 次计数变化，跳过部分上报并打乱、重复快照，验证累计、清零、到量断流、换核、账期和异常帧。执行 `python3 -IBS tests/properties/user_totals.py` 可单独复查。带可选补丁的核心还会在六协议回环测试中强杀监控，离线建立 1,001 条连接后重启并重复同步。构建与验收见 [按用户累计](../../extras/user-traffic/README.md)。
+
 ## 可选的形式化检查
 
 安装 Z3 后运行 `z3 tests/properties/invariants.smt2`。三个查询都应返回 `unsat`。默认测试无需 Z3。

@@ -208,4 +208,69 @@ with ExitStack() as stack:
     connect(0, 7)
     flush()
     assert used()[guest] == [23, 4], used()
+    state = read(directory / "ledger.json")
+    if os.environ.get("SBD_TEST_USER_TOTALS") == "1":
+        assert "counters" in state, "未启用核心累计计费"
+    else:
+        assert state["version"] == 1 and "counters" not in state, "官方核心应继续使用逐连接账本"
+    if "counters" in state:
+        # 强杀监控，在同一核心内新建超过回放上限的连接。按凭据逐向对账。
+        watcher.kill()
+        watcher.wait(5)
+        online.unlink(missing_ok=True)
+        expected = state["totals"]
+        for i in range(1001):
+            index = 6 if i % 2 else 0
+            size = 100 + i % 9
+            front, back = connect(index, size)
+            front.close()
+            back.close()
+            pair = expected["owner" if index == 6 else guest]
+            pair[0] += size
+            pair[1] += 2
+        watcher = start(*args)
+        wait_for(online.exists)
+        for _ in range(2):
+            assert used() == expected, used()
+            flush()
+        assert used() == expected, used()
+        official = os.environ.get("SBD_TEST_OFFICIAL_BIN")
+        if official:
+            # 用同一份配置和账本真实切换 v2 → v1 → v2，再分别重启监控和重复同步。
+            for executable, version in ((official, 1), (binary, 2)):
+                stop(server_process)
+                wait_for(lambda: not online.exists())
+                if version == 2:
+                    stop(watcher)
+                server_process = start(executable, *core[1:])
+                if version == 2:
+                    # 新实例在监控之前产生的首笔流量必须补收。
+                    def ready():
+                        assert server_process.poll() is None
+                        with socket.socket() as probe:
+                            return probe.connect_ex(address(group["api"]["listen_port"])) == 0
+                    wait_for(ready)
+                    front, back = connect(1, 61)
+                    front.close()
+                    back.close()
+                    expected[guest][0] += 61
+                    expected[guest][1] += 2
+                    watcher = start(*args)
+                wait_for(online.exists)
+                ledger = read(directory / "ledger.json")
+                assert ledger["version"] == version and ("counters" in ledger) == (version == 2)
+                assert ledger["totals"] == expected
+                front, back = connect(0, 37)
+                expected[guest][0] += 37
+                expected[guest][1] += 2
+                flush()
+                stop(watcher)
+                watcher = start(*args)
+                wait_for(online.exists)
+                assert used() == expected, used()
+                front.close()
+                back.close()
+                flush()
+                flush()
+                assert used() == expected, used()
     print("跨节点计费、短连接、监控重启、强制断流、对照连接、核心重启、重置及停复用通过")

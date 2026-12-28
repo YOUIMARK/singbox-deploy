@@ -119,4 +119,5 @@ t_case '规则集名称的归一化、感叹号、目录别名及摘要边界' p
 t_case '单项与整批 HTTPS 校验均拒绝非法地址' url_properties
 t_case '分享链接属性：拒绝静默丢字段且随机变异不泄漏内部异常' link_properties
 t_case '策略登记属性：任意编辑后登记闭包、身份稳定且重排幂等' policy_properties
+t_case '按用户累计快照丢帧、重放、重置、换核和异常整帧' python3 -IBS "$ROOT/tests/properties/user_totals.py"
 t_finish

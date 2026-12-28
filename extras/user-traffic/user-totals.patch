@@ -1,0 +1,234 @@
+diff --git a/common/trafficcontrol/manager.go b/common/trafficcontrol/manager.go
+index 5e938cf..cb00b15 100644
+--- a/common/trafficcontrol/manager.go
++++ b/common/trafficcontrol/manager.go
+@@ -35,6 +35,11 @@ var (
+ )
+ 
+ type Manager struct {
++	userEpoch               uuid.UUID
++	userStarted             int64
++	userClosed              map[UserKey]UserTotal
++	userOverflow            bool
++	userClosedCount         uint64
+ 	connections             compatible.Map[uuid.UUID, Tracker]
+ 	closedConnectionsAccess sync.Mutex
+ 	closedConnections       list.List[TrackerMetadata]
+@@ -46,7 +51,11 @@ type Manager struct {
+ }
+ 
+ func NewManager() *Manager {
++	epoch, _ := uuid.NewV4()
+ 	return &Manager{
++		userEpoch:       epoch,
++		userStarted:     time.Now().UnixMilli(),
++		userClosed:      make(map[UserKey]UserTotal),
+ 		eventSubscriber: observable.NewSubscriber[ConnectionEvent](256),
+ 	}
+ }
+@@ -95,6 +104,7 @@ func (m *Manager) leave(tracker Tracker) {
+ 		m.closedConnectionsAccess.Unlock()
+ 		return
+ 	}
++	m.addUserTotal(metadata)
+ 	metadata.ClosedAt = closedAt
+ 	metadataCopy := *metadata
+ 	if m.closedConnections.Len() >= closedConnectionsLimit {
+diff --git a/common/trafficcontrol/user_totals.go b/common/trafficcontrol/user_totals.go
+new file mode 100644
+index 0000000..205ad5c
+--- /dev/null
++++ b/common/trafficcontrol/user_totals.go
+@@ -0,0 +1,63 @@
++package trafficcontrol
++
++import (
++	"errors"
++	"maps"
++
++	"github.com/gofrs/uuid/v5"
++)
++
++type UserKey struct{ Inbound, User string }
++type UserTotal struct {
++	Upload, Download int64
++	Active           []uuid.UUID
++}
++
++// 只在成功移除连接时归并一次。沿用关闭锁和原有计数器，转发路径不增加原子操作。
++func (m *Manager) addUserTotal(c *TrackerMetadata) {
++	if c.Metadata.User == "" {
++		return
++	}
++	k := UserKey{c.Metadata.Inbound, c.Metadata.User}
++	t, ok := m.userClosed[k]
++	if !ok && len(m.userClosed) >= 65536 {
++		m.userOverflow = true
++		return
++	}
++	t.Upload += c.Upload.Load()
++	t.Download += c.Download.Load()
++	m.userClosed[k] = t
++	m.userClosedCount++
++}
++
++// 活跃连接和已关闭累计在同一临界区读取，关流不会恰好被计两次或遗漏。
++func (m *Manager) UserTotals(idle bool, closed *uint64) (uuid.UUID, int64, map[UserKey]UserTotal, error) {
++	m.closedConnectionsAccess.Lock()
++	defer m.closedConnectionsAccess.Unlock()
++	if m.userOverflow || m.userEpoch == uuid.Nil {
++		return uuid.Nil, 0, nil, errors.New("user traffic counters unavailable")
++	}
++	// 上次没有活跃连接且未出现新关流时，空闲采样不复制用户表。
++	if idle && *closed == m.userClosedCount {
++		empty := true
++		m.connections.Range(func(_ uuid.UUID, _ Tracker) bool { empty = false; return false })
++		if empty {
++			return m.userEpoch, m.userStarted, nil, nil
++		}
++	}
++	*closed = m.userClosedCount
++	totals := maps.Clone(m.userClosed)
++	m.connections.Range(func(id uuid.UUID, tracker Tracker) bool {
++		c := tracker.Metadata()
++		if c.Metadata.User != "" {
++			k := UserKey{c.Metadata.Inbound, c.Metadata.User}
++			t := totals[k]
++			t.Upload += c.Upload.Load()
++			t.Download += c.Download.Load()
++			t.Active = append(t.Active, id)
++			totals[k] = t
++		}
++		return true
++	})
++	return m.userEpoch, m.userStarted, totals, nil
++}
+diff --git a/daemon/started_service.go b/daemon/started_service.go
+index ca091ff..acfd7ae 100644
+--- a/daemon/started_service.go
++++ b/daemon/started_service.go
+@@ -812,6 +812,9 @@ func (s *StartedService) SubscribeConnections(request *SubscribeConnectionsReque
+ 	}
+ 	defer trafficManager.UnSubscribeEvents(subscription)
+ 
++	if request.UserTotals {
++		return s.subscribeUserTotals(request, server, trafficManager, subscription, done)
++	}
+ 	connectionSnapshots := make(map[uuid.UUID]connectionSnapshot)
+ 	initialEvents := s.buildInitialConnectionState(trafficManager, connectionSnapshots)
+ 	err = server.Send(&ConnectionEvents{
+diff --git a/daemon/started_service.proto b/daemon/started_service.proto
+index 2c27937..32de732 100644
+--- a/daemon/started_service.proto
++++ b/daemon/started_service.proto
+@@ -154,6 +154,7 @@ message ClashModeStatus {
+ }
+ 
+ message SubscribeConnectionsRequest {
++  bool user_totals = 1001;
+   int64 interval = 1;
+ }
+ 
+@@ -172,7 +173,22 @@ message ConnectionEvent {
+   int64 closedAt = 6;
+ }
+ 
++message UserTraffic {
++  string inbound = 1;
++  string user = 2;
++  int64 upload = 3;
++  int64 download = 4;
++  repeated string active = 5;
++}
++
++message UserTrafficSnapshot {
++  bytes epoch = 1;
++  int64 started = 2;
++  repeated UserTraffic totals = 3;
++}
++
+ message ConnectionEvents {
++  UserTrafficSnapshot user_totals = 1001;
+   repeated ConnectionEvent events = 1;
+   bool reset = 2;
+ }
+diff --git a/daemon/user_totals.go b/daemon/user_totals.go
+new file mode 100644
+index 0000000..eb56cbe
+--- /dev/null
++++ b/daemon/user_totals.go
+@@ -0,0 +1,74 @@
++package daemon
++
++import (
++	"maps"
++	"slices"
++	"time"
++
++	"github.com/sagernet/sing-box/common/trafficcontrol"
++	"github.com/sagernet/sing/common/observable"
++	"google.golang.org/grpc"
++)
++
++// 事件只用于提前唤醒。即使队列满，下一次时钟采样仍读取同一组绝对值。
++func (s *StartedService) subscribeUserTotals(request *SubscribeConnectionsRequest, server grpc.ServerStreamingServer[ConnectionEvents], m *trafficcontrol.Manager, events observable.Subscription[trafficcontrol.ConnectionEvent], done <-chan struct{}) error {
++	interval := time.Duration(request.Interval)
++	if interval <= 0 {
++		interval = time.Second
++	}
++	ticker := time.NewTicker(max(interval, 50*time.Millisecond))
++	defer ticker.Stop()
++	var last map[trafficcontrol.UserKey]trafficcontrol.UserTotal
++	var closed uint64
++	var idle bool
++	equal := func(a, b trafficcontrol.UserTotal) bool {
++		return a.Upload == b.Upload && a.Download == b.Download && slices.Equal(a.Active, b.Active)
++	}
++	send := func() error {
++		epoch, started, totals, err := m.UserTotals(idle, &closed)
++		if err != nil || totals == nil {
++			return err
++		}
++		if last != nil && maps.EqualFunc(last, totals, equal) {
++			return nil
++		}
++		frame := &UserTrafficSnapshot{Epoch: epoch[:], Started: started}
++		idle = true
++		for k, t := range totals {
++			row := &UserTraffic{Inbound: k.Inbound, User: k.User, Upload: t.Upload, Download: t.Download}
++			for _, id := range t.Active {
++				idle = false
++				row.Active = append(row.Active, id.String())
++			}
++			frame.Totals = append(frame.Totals, row)
++		}
++		err = server.Send(&ConnectionEvents{Reset_: last == nil, UserTotals: frame})
++		last = totals
++		return err
++	}
++	if err := send(); err != nil {
++		return err
++	}
++	var wake <-chan time.Time
++	for {
++		select {
++		case <-s.ctx.Done():
++			return s.ctx.Err()
++		case <-server.Context().Done():
++			return server.Context().Err()
++		case <-done:
++			return nil
++		case <-events:
++			if wake == nil {
++				wake = time.After(10 * time.Millisecond)
++			}
++			continue
++		case <-wake:
++		case <-ticker.C:
++		}
++		if err := send(); err != nil {
++			return err
++		}
++		wake = nil
++	}
++}

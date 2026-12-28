@@ -275,6 +275,10 @@ def main(root, command, *args):
     elif command == "list":
         ledger = read(directory / "ledger.json")
         print(f'  每月 {group["day"]} 日 00:00 重置 · {group["zone"]} · 短月取月末')
+        if "counters" in ledger:
+            print("  计费来源 · 核心按用户累计，监控重连可补记同一核心本账期的流量")
+        else:
+            print("  计费来源 · 连接事件，监控离线时已关闭的连接可能漏记")
         for index, (key, user) in enumerate(users.items(), 1):
             up, down = ledger["totals"].get(key, [0, 0])
             status = "停用" if not user["enabled"] else "已用尽" if blocked(user, [up, down]) else "正常"

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""订阅 sing-box 连接事件。仅监控进程写账本，流量和去重游标一起提交。"""
+"""订阅 sing-box 用户累计值或连接事件。仅监控进程写账本，流量和游标一起提交。"""
 import fcntl
 import http.client
 import os
 import queue
+import re
 import signal
 import socket
 import sys
@@ -86,6 +87,87 @@ def decode_events(data, first):
     return events
 
 
+# 自编译核心可选扩展。官方核心会略过未知请求字段，仍返回原有连接事件。
+USER_TOTALS = b"\xc8\x3e\x01"  # SubscribeConnectionsRequest.user_totals = 1001
+
+
+def validate_ledger(state):
+    # 损坏的累计游标不能当成首次接入，否则整段历史都会重新收费。
+    version = state.get("version")
+    require(type(version) is int and version == (2 if "counters" in state else 1), "未知账本版本")
+    if version == 1:
+        return
+    cursor = state["counters"]
+    require(isinstance(cursor, dict) and isinstance(cursor.get("epoch"), str) and
+            re.fullmatch("[0-9a-f]{32}", cursor["epoch"]) and int(cursor["epoch"], 16) and
+            isinstance(cursor.get("values"), dict) and type(cursor.get("gap", False)) is bool and
+            state.get("live") == {} and state.get("closed") == [], "累计账本游标无效")
+    for table in (cursor["values"], state.get("totals")):
+        require(isinstance(table, dict) and all(
+            isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair)
+            for pair in table.values()), "累计账本计数无效")
+    schedule = state.get("schedule")
+    require(isinstance(state.get("reset"), dict) and state["totals"].keys() == state["reset"].keys() and
+            all(isinstance(token, str) for token in state["reset"].values()) and
+            type(state.get("cycle")) is int and state["cycle"] > 0 and
+            isinstance(schedule, list) and len(schedule) == 2 and type(schedule[0]) is int and
+            1 <= schedule[0] <= 31 and isinstance(schedule[1], str) and schedule[1], "累计账本重置或账期记录无效")
+
+
+def user_snapshot(data, first, names):
+    """校验一整份核心累计值，只合并登记过的入站和认证用户名。"""
+    body = reset = None
+    events = False
+    for field, raw in fields(data):
+        if field == 1001:
+            require(body is None, "重复的用户快照")
+            body = raw
+        elif field == 2:
+            require(reset is None, "重复的快照标记")
+            reset = raw
+        elif field == 1:
+            events = True
+    if body is None:
+        return None
+    require((0 if reset is None else reset) == int(first) and not events, "用户快照标记错误")
+    epoch = started = None
+    totals, live, seen = {}, {}, set()
+    for field, raw in fields(body):
+        if field == 1:
+            require(epoch is None, "重复的计数实例")
+            epoch = raw
+        elif field == 2:
+            require(started is None, "重复的实例时间")
+            started = raw
+        elif field == 3:
+            row = list(fields(raw))
+            values = {}
+            for tag, value in row:
+                if tag in (1, 2, 3, 4):
+                    require(tag not in values, "重复的用户计数字段")
+                    values[tag] = value
+            name = (values.get(1, b""), values.get(2, b""))
+            require(all(isinstance(v, bytes) for v in name) and name not in seen, "用户计数归属错误")
+            seen.add(name)
+            key = names.get(name)
+            if key is None:
+                continue
+            total = totals.setdefault(key, [0, 0])
+            for i in (0, 1):
+                value = values.get(3+i, 0)
+                require(isinstance(value, int) and value < 2**63, "用户计数无效")
+                total[i] += value
+            for tag, ident in row:
+                if tag == 5:
+                    require(isinstance(ident, bytes) and len(ident) == 36, "活跃连接 ID 无效")
+                    ident = ident.decode("ascii")
+                    require(ident not in live, "活跃连接重复")
+                    live[ident] = [key, 0, 0]
+    require(isinstance(epoch, bytes) and len(epoch) == 16 and any(epoch) and
+            isinstance(started, int) and 0 < started < 2**63, "用户计数实例无效")
+    return epoch.hex(), started, totals, live
+
+
 def request(api, method, message=b""):
     conn = http.client.HTTPConnection("127.0.0.1", api["listen_port"], timeout=3)
     try:
@@ -128,7 +210,7 @@ def disconnect(api, ident):
 def subscribe(api, fast):
     """主线程持有套接字。仅在收到快照后启动阻塞读，退出时主动唤醒读线程。"""
     messages = queue.Queue(64)
-    conn, response = request(api, "SubscribeConnections", FAST_INTERVAL if fast else b"")
+    conn, response = request(api, "SubscribeConnections", (FAST_INTERVAL if fast else b"") + USER_TOTALS)
 
     def receive():
         try:
@@ -177,7 +259,9 @@ class Meter:
         self.directory = directory
         self.path = directory / "ledger.json"
         self.state = read(self.path)
-        require(self.state["version"] == 1, "未知账本版本")
+        # 旧监控不理解累计游标，拒绝让它把核心的关闭历史再计一次。
+        validate_ledger(self.state)
+        self.legacy_saved = self.path.stat().st_mtime_ns // 1_000_000
         self.totals = self.state["totals"]
         self.live = self.state["live"]
         self.closed = OrderedDict.fromkeys(self.state.pop("closed"))
@@ -217,13 +301,16 @@ class Meter:
     def fast(self):
         return time.monotonic() < self.fast_until
 
-    def rollover(self, now=None):
+    def rollover(self, now=None, *, connected=False):
         schedule = [self.group["day"], self.group["zone"]]
         start = period(schedule[0], self.tz, now)
         cycle = start.year * 12 + start.month
         self.start_ms = int(start.timestamp()) * 1000
         changed = schedule != self.state.get("schedule")
         due = not changed and cycle > self.state["cycle"]
+        # 在线跨期沿用上一采样游标。核心空闲时不发帧，之后的本期重连仍须补差。
+        if due and not connected and "counters" in self.state:
+            self.state["counters"]["gap"] = True
         if changed or due:
             self.state.update(schedule=schedule, cycle=cycle)
             self.dirty = True
@@ -233,12 +320,69 @@ class Meter:
                 self.totals[key] = [0, 0]
                 self.dirty = True
 
+    def cumulative(self, first, epoch, started, readings, live):
+        """用户累计快照是独立计费来源，绝不再叠加逐连接的增量或回放。"""
+        cursor = self.state.get("counters", {})
+        same = cursor.get("epoch") == epoch
+        require(first or same, "计数实例中途发生变化")
+        previous = cursor["values"] if same else {}
+        for key, old in previous.items():
+            if key in self.users:
+                require(key in readings and len(old) == 2 and all(a >= b for a, b in zip(readings[key], old)),
+                        "同一核心用户累计值回退")
+        # 同一核心在监控停机期间跨月时，只有累计量，无法还原月初的分界值。
+        # 以第一份可用读数为新起点，避免把旧账期流量扣到本期。
+        uncertain = first and started < self.start_ms and (not same or cursor.get("gap"))
+        # 旧监控若已在本实例记过逐连接流量，无法从新累计量中分离已收部分。
+        # 历史被清理后，旧监控的空快照也会清掉 live。已记用量或手动重置仍是计费证据。
+        legacy = not cursor and started <= self.legacy_saved and (
+            self.closed or self.live or any(map(any, self.totals.values())) or any(self.state["reset"].values()))
+        if uncertain or legacy:
+            print("跨账期或切换计费来源，无法拆分的累计值已作为新基线。", file=sys.stderr)
+        opened = {entry[0] for ident, entry in live.items() if ident not in self.live}
+        urgent = False
+        for key, pair in readings.items():
+            old = previous.get(key, [0, 0])
+            changed = pair != old
+            if changed and not (uncertain or legacy):
+                self.totals[key][0] += pair[0] - old[0]
+                self.totals[key][1] += pair[1] - old[1]
+            if changed or key in opened:
+                urgent |= self.check_quota(key) or (self.denied.get(key, False) and key in opened)
+        if not same or previous != readings or cursor.get("gap"):
+            self.state["counters"] = {"epoch": epoch, "values": readings}
+            self.dirty = True
+        self.state["version"] = 2
+        self.state["live"] = self.live = live
+        self.closed.clear()
+        if urgent and not first:
+            self.enforce()
+
+    def receive(self, data, first):
+        if first or "counters" in self.state:
+            snapshot = user_snapshot(data, first, self.names)
+            if snapshot is not None:
+                self.cumulative(first, *snapshot)
+                return
+            require(first, "用户累计快照缺失")
+        self.events(data, first)
+        if first:
+            self.legacy_saved = time.time_ns() // 1_000_000
+
     def events(self, data, first):
+        # 完整校验旧接口首帧后再切换，坏帧不能破坏累计游标。
+        events = decode_events(data, first)
+        if "counters" in self.state:
+            require(first, "用户累计快照缺失")
+            del self.state["counters"]
+            self.state["version"] = 1
+            self.live.clear()
+            self.dirty = True
         # 首帧含活跃连接和最多 1000 条最近关闭的连接。重连时按 UUID 去重，
         # 关流按最终绝对值补差，跨账期仅清用量，保留在途连接的计数起点。
         seen = set()
         urgent = False
-        for ident, name, up, down, closed in decode_events(data, first):
+        for ident, name, up, down, closed in events:
             if ident in self.closed:
                 if first:
                     self.closed.move_to_end(ident)
@@ -292,7 +436,9 @@ class Meter:
     def save(self):
         if self.dirty:
             try:
-                write(self.path, dict(self.state, closed=list(self.closed)))
+                # 累计模式只持久化每个用户的读数，活跃 ID 仅用于本次订阅的断流。
+                write(self.path, dict(self.state, live={} if "counters" in self.state else self.live,
+                                      closed=list(self.closed)))
             except OSError as error:
                 # 存储异常不应让已超额的用户继续转发。保留内存游标，下轮重试。
                 print(f"流量保存失败，将重试。{error}", file=sys.stderr)
@@ -348,10 +494,17 @@ def monitor(root):
             time.sleep(0.02)
     meter = Meter(directory)
     stamp = None
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # 保存和计数更新必须完成整帧，避免收到终止信号后落盘半份累计差额。
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
     online.unlink(missing_ok=True)
     try:
-        while True:
+        while not stopping:
             # 先看同步请求，再读对应的登记，避免用上次配置确认一次新调额。
             requested = sync.exists()
             modified = reg.stat().st_mtime_ns
@@ -371,7 +524,7 @@ def monitor(root):
             try:
                 fast = meter.fast()
                 with closing(subscribe(meter.group["api"], fast)) as frames:
-                    meter.events(next(frames), True)
+                    meter.receive(next(frames), True)
                     applied = meter.enforce(force=True)
                     if fast != meter.fast():
                         continue
@@ -379,10 +532,12 @@ def monitor(root):
                     if requested and applied:
                         sync.unlink(missing_ok=True)
                     for data in frames:
+                        if stopping:
+                            return
                         if data is not None:
-                            meter.events(data, False)
+                            meter.receive(data, False)
                         else:
-                            meter.rollover()
+                            meter.rollover(connected=True)
                             meter.enforce()
                             if sync.exists() or (not pending.exists() and reg.stat().st_mtime_ns != stamp):
                                 break
