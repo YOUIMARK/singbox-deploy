@@ -14,6 +14,8 @@
 
 菜单功能主要位于 lib/entries.sh、lib/rules.sh、lib/tls.sh、lib/peers.sh 和 lib/users.sh。记录写入集中在 lib/records.sh。核心 Schema、版本和配置检查集中在 lib/schema.sh。
 
+在线安装和更新优先查询 GitHub API。查询失败时，管理器从本仓库 main 的 Atom 订阅锁定首条提交，按同一提交下载并校验清单。核心从 sing-box 官方最新稳定版或指定版本发布页读取版本，再从资源列表提取对应发行包的 SHA-256。版本不符、摘要缺失或校验失败时停止安装。
+
 ## 2. 一次菜单操作如何运行
 
 1. singbox-deploy.sh 读取发布清单并加载模块。

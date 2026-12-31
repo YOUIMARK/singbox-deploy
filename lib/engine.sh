@@ -294,23 +294,67 @@ sbd_engine_asset() {
     printf 'sing-box-%s-linux-%s%s.tar.gz\n' "$version" "$arch" "$suffix"
 }
 
+# GitHub 发布页的资源列表按需加载。只接受官方仓库的版本和目标包自己的摘要。
+sbd_engine_page_tag() {
+    awk -v RS='<' -F'"' -v prefix='https://github.com/SagerNet/sing-box/releases/expanded_assets/' '
+        /^span[[:space:]][^>]*>[[:space:]]*(Pre-release|Draft)[[:space:]]*$/ { exit 1 }
+        /^include-fragment[[:space:]]/ {
+            for (i = 2; i <= NF; i += 2) {
+                if ($(i-1) !~ /[[:space:]]src=$/ || index($i, prefix) != 1) continue
+                if (++found > 1) exit 1
+                print substr($i, length(prefix)+1)
+            }
+        }' "$1"
+}
+
+sbd_engine_page_digest() {
+    awk -v RS='<' -F'"' -v label="Copy to clipboard digest for $2" '
+        /^clipboard-copy[[:space:]]/ {
+            name = digest = ""
+            for (i = 2; i <= NF; i += 2) {
+                if ($(i-1) ~ /[[:space:]]aria-label=$/) name = $i
+                if ($(i-1) ~ /[[:space:]]value=$/) digest = $i
+            }
+            if (name == label) { matches++; result = digest }
+        }
+        END { if (matches == 1) print result }' "$1"
+}
+
 sbd_engine_fetch() {
-    local requested="$1" stage="$2" arch family version asset endpoint tag digest
+    local requested="$1" stage="$2" arch family version asset endpoint tag digest pinned='' page=latest
+    local releases='https://github.com/SagerNet/sing-box/releases' api='https://api.github.com/repos/SagerNet/sing-box/releases'
     if ! arch=$(sbd_arch) || ! family=$(sbd_os); then return 1; fi
     if [[ "$requested" = latest ]]; then
-        endpoint='https://api.github.com/repos/SagerNet/sing-box/releases/latest'
+        endpoint="$api/latest"
     else
-        version=$(sbd_release_version "$requested") || return 1
-        endpoint="https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$version"
+        pinned=$(sbd_release_version "$requested") || return 1
+        endpoint="$api/tags/v$pinned"
+        page="tag/v$pinned"
     fi
-    sbd_download "$endpoint" "$stage/release.json" || return 1
-    tag=$(jq -er 'select(.prerelease==false and .draft==false) | .tag_name | select(type=="string")' "$stage/release.json") || { _error '远端没有明确稳定版记录'; return 1; }
+    if sbd_download "$endpoint" "$stage/release.json" 2>/dev/null &&
+        tag=$(jq -er '.tag_name | select(type=="string" and length>0)' "$stage/release.json" 2>/dev/null); then
+        jq -e '.prerelease==false and .draft==false' "$stage/release.json" >/dev/null || { _error '远端没有明确稳定版记录'; return 1; }
+        page=''
+    else
+        sbd_info 'GitHub API 未返回有效版本，改查 GitHub 官方发布页'
+        sbd_download "$releases/$page" "$stage/release.html" || return 1
+        if ! tag=$(sbd_engine_page_tag "$stage/release.html") || [[ "$tag" != v* ]]; then
+            _error '发布页没有可用的稳定版记录'
+            return 1
+        fi
+    fi
     version=$(sbd_release_version "$tag") || return 1
-    if [[ "$requested" != latest && "$version" != "$(sbd_release_version "$requested")" ]]; then _error '返回的 release 与指定版本不符'; return 1; fi
+    if [[ -n "$pinned" && "$version" != "$pinned" ]]; then _error '返回的 release 与指定版本不符'; return 1; fi
     asset=$(sbd_engine_asset "$version" "$arch" "$family") || return 1
-    jq -e --arg name "$asset" '[.assets[]? | select(.name==$name)] | length==1' "$stage/release.json" >/dev/null || { _error "官方发行包不存在: $asset"; return 1; }
-    digest=$(jq -er --arg name "$asset" '.assets[] | select(.name==$name) | .digest | select(type=="string" and startswith("sha256:"))' "$stage/release.json") || { _error '官方发行包缺少 SHA-256 摘要'; return 1; }
-    sbd_download "https://github.com/SagerNet/sing-box/releases/download/v$version/$asset" "$stage/release.tar.gz" || return 1
+    if [[ -n "$page" ]]; then
+        sbd_download "$releases/expanded_assets/v$version" "$stage/assets.html" || return 1
+        digest=$(sbd_engine_page_digest "$stage/assets.html" "$asset") || return 1
+    else
+        jq -e --arg name "$asset" '[.assets[]? | select(.name==$name)] | length==1' "$stage/release.json" >/dev/null || { _error "官方发行包不存在: $asset"; return 1; }
+        digest=$(jq -r --arg name "$asset" '.assets[] | select(.name==$name) | .digest' "$stage/release.json") || return 1
+    fi
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { _error '官方发行包缺少唯一有效的 SHA-256 摘要'; return 1; }
+    sbd_download "$releases/download/v$version/$asset" "$stage/release.tar.gz" || return 1
     printf '%s  %s\n' "${digest#sha256:}" "$stage/release.tar.gz" | sha256sum -c - >/dev/null || { _error '发行包 SHA-256 校验失败'; return 1; }
     sbd_engine_unpack "$stage/release.tar.gz" "$stage/engine" "$version" "$asset"
 }

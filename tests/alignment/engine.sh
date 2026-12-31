@@ -138,6 +138,57 @@ fetch_contract() {
     t_contains "$CASE_TMP/unpack-args" '1.14.10 sing-box-1.14.10-linux-arm64-musl.tar.gz'
     t_run 0 sbd_engine_fetch 1.14.10 "$CASE_TMP"
     t_contains "$CASE_TMP/downloads" /releases/tags/v1.14.10
+    t_absent "$CASE_TMP/downloads" /expanded_assets/
+    printf '%s' '{"tag_name":"v1.14.10","prerelease":true,"draft":false}' > "$CASE_TMP/metadata.json"
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_contains "$CASE_TMP/output" '远端没有明确稳定版记录'
+}
+fetch_fallback() {
+    local base=https://github.com/SagerNet/sing-box/releases name=sing-box-1.14.10-linux-arm64-musl.tar.gz
+    local hash=4bc37329ae8e38e8085fc102535e20204bc6fb3ff32b1f1b19b4a4828c048f9b
+    local badge='' body='transport-boundary' row
+    row="<clipboard-copy value=\"sha256:$hash\" aria-label=\"Copy to clipboard digest for $name\"></clipboard-copy>"
+    sbd_os() { echo alpine; }
+    sbd_arch() { echo arm64; }
+    sbd_download() {
+        printf '%s\n' "$1" >> "$CASE_TMP/downloads"
+        case "$1" in
+            https://api.github.com/*/latest) return 1 ;;
+            https://api.github.com/*/tags/*) printf 'bad json' > "$2" ;;
+            "$base/latest"|"$base/tag/"*)
+                printf '%s<include-fragment src="%s/expanded_assets/v1.14.10">' "$badge" "$base" > "$2" ;;
+            "$base/expanded_assets/v1.14.10") printf '%s' "$row" > "$2" ;;
+            "$base/download/v1.14.10/$name") printf '%s' "$body" > "$2" ;;
+            *) return 1 ;;
+        esac
+    }
+    sbd_engine_unpack() { printf '%s\n' "$3 $4" >> "$CASE_TMP/unpacked"; }
+    t_run 0 sbd_engine_fetch latest "$CASE_TMP"
+    t_contains "$CASE_TMP/downloads" "$base/latest"
+    t_contains "$CASE_TMP/unpacked" "1.14.10 $name"
+    t_run 0 sbd_engine_fetch v1.14.10 "$CASE_TMP"
+    t_contains "$CASE_TMP/downloads" "$base/tag/v1.14.10"
+    body=corrupted
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_contains "$CASE_TMP/output" '发行包 SHA-256 校验失败'
+    t_assert '损坏包未进入解包' test "$(wc -l < "$CASE_TMP/unpacked")" = 2
+    : > "$CASE_TMP/downloads"
+    t_run 1 sbd_engine_fetch 1.14.11 "$CASE_TMP"
+    badge='<span class="Label">Pre-release</span>'
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    badge="<include-fragment src=\"$base/expanded_assets/v1.14.10\">"
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_absent "$CASE_TMP/downloads" /expanded_assets/
+    badge=''
+    local original="$row"
+    row="$original<clipboard-copy aria-label=\"Copy to clipboard digest for $name\"></clipboard-copy>"
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_contains "$CASE_TMP/output" '缺少唯一有效的 SHA-256 摘要'
+    row="$original$original"
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    row=${row//arm64/amd64}
+    t_run 1 sbd_engine_fetch latest "$CASE_TMP"
+    t_absent "$CASE_TMP/downloads" /download/
 }
 fresh_install() {
     e_fixture systemd no
@@ -302,6 +353,7 @@ fi
 t_case '稳定版与 amd64/arm64 默认-musl 映射' asset_contract
 t_case '完整发行包解压与版本实测' unpack_contract
 t_case 'latest 与指定稳定版下载实际参数' fetch_contract
+t_case 'API 失败后核对发布页、指定版本与唯一包摘要' fetch_fallback
 t_case '首次核心安装自启但保持停止' fresh_install
 t_case '核心文件缺失时使用候选核心保留单配置重装' keep_reinstall
 t_case '运行升级停止后再启动验证' running_upgrade

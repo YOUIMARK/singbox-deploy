@@ -118,6 +118,35 @@ fetch_https_only() {
     t_contains "$CASE_TMP/http-calls" '--proto =https'
     t_contains "$CASE_TMP/http-calls" '--proto-redir =https'
 }
+commit_fallback() {
+    local sha=0123456789abcdef0123456789abcdef01234567 reply='' first
+    first="https://github.com/YOUIMARK/singbox-deploy/commit/$sha"
+    sbd_install_fetch() {
+        printf '%s\n' "$1" >> "$CASE_TMP/urls"
+        case "$1" in
+            https://api.github.com/repos/YOUIMARK/singbox-deploy/commits/main)
+                [[ "${3:-}" = application/vnd.github.sha && -n "$reply" ]] && printf '%s' "$reply" > "$2" ;;
+            https://github.com/YOUIMARK/singbox-deploy/commits/main.atom)
+                printf '<feed><entry><link href="%s"/></entry><entry><link href="https://github.com/YOUIMARK/singbox-deploy/commit/%s"/></entry></feed>' "$first" "$sha" > "$2" ;;
+            *) return 1 ;;
+        esac
+    }
+    reply="$sha"
+    t_run 0 sbd_install_commit "$CASE_TMP"
+    t_absent "$CASE_TMP/urls" main.atom
+    reply=$'{"tree":{\n"sha":"1111111111111111111111111111111111111111"\n}}'
+    t_assert '异常响应不采用嵌套的树 SHA' test "$(sbd_install_commit "$CASE_TMP")" = "$sha"
+    : > "$CASE_TMP/urls"
+    reply=''
+    t_run 0 sbd_install_commit "$CASE_TMP"
+    t_contains "$CASE_TMP/urls" main.atom
+    t_assert '提交号不混入提示' test "$(sbd_install_commit "$CASE_TMP")" = "$sha"
+    reply='{"message":"rate limit"}'
+    first="https://github.com/other/project/commit/$sha"
+    t_run 1 sbd_install_commit "$CASE_TMP"
+    first='https://github.com/YOUIMARK/singbox-deploy/commit/abc123'
+    t_run 1 sbd_install_commit "$CASE_TMP"
+}
 root_guard() {
     if [[ "$EUID" = 0 ]]; then
         t_run 0 sbd_install_require_root
@@ -135,4 +164,5 @@ t_case '坏清单不能逃逸路径' broken_manifest
 t_case '真实 --local --no-menu 安装入口隔离运行' main_local_install
 t_case '真实权限谓词拒绝非 root 安装' root_guard
 t_case '安装下载限制初始与重定向协议' fetch_https_only
+t_case '管理器优先 API，回退只接受本仓库首个完整提交号' commit_fallback
 t_finish

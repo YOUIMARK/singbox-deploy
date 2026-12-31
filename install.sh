@@ -73,7 +73,8 @@ sbd_install_fetch() {
     local url="$1" target="$2"
     [[ "$url" = https://* ]] || { _error '安装下载地址必须使用 HTTPS'; return 1; }
     if command -v curl >/dev/null 2>&1; then
-        curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 "$url" -o "$target" || { _error "下载失败: $url"; return 1; }
+        curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
+            -H "Accept: ${3:-*/*}" "$url" -o "$target" || { _error "下载失败: $url"; return 1; }
     else
         _error '需要 curl 才能安全下载发布文件'
         return 1
@@ -82,8 +83,24 @@ sbd_install_fetch() {
 }
 
 sbd_install_commit() {
-    local file="$1" ref
-    ref=$(awk -F'"' '/"sha"[[:space:]]*:[[:space:]]*"/ { print $4; exit }' "$file") || return 1
+    local stage="$1" ref
+    # 只请求提交号，避免从 JSON 中误取 tree 或 parent 的 SHA。
+    if sbd_install_fetch 'https://api.github.com/repos/YOUIMARK/singbox-deploy/commits/main' "$stage/commit.sha" application/vnd.github.sha 2>/dev/null &&
+        ref=$(<"$stage/commit.sha") && [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+        printf '%s\n' "$ref"
+        return 0
+    fi
+    printf '%s\n' '[信息] GitHub API 未返回有效提交，改查 GitHub main 提交订阅' >&2
+    sbd_install_fetch 'https://github.com/YOUIMARK/singbox-deploy/commits/main.atom' "$stage/commits.atom" || return 1
+    # 安装前可能还没有 jq 和 Python。只取首条记录，避免误用更早的提交。
+    ref=$(awk -v RS='<' -F'"' -v prefix='https://github.com/YOUIMARK/singbox-deploy/commit/' '
+        /^entry>/ { if (entry++) exit }
+        /^\/entry>/ { exit }
+        entry && /^link[[:space:]]/ {
+            for (i = 2; i <= NF; i += 2)
+                if ($(i-1) ~ /[[:space:]]href=$/ && index($i, prefix) == 1) print substr($i, length(prefix)+1)
+            exit
+        }' "$stage/commits.atom") || return 1
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
     printf '%s\n' "$ref"
 }
@@ -92,8 +109,7 @@ sbd_install_download() {
     local stage="$1" rel ref="${SBD_INSTALL_REF:-}" base
     sbd_install_ensure_curl || return 1
     if [[ -z "$ref" ]]; then
-        sbd_install_fetch 'https://api.github.com/repos/YOUIMARK/singbox-deploy/commits/main' "$stage/commit.json" || return 1
-        ref=$(sbd_install_commit "$stage/commit.json") || { _error '无法解析安装提交'; return 1; }
+        ref=$(sbd_install_commit "$stage") || { _error '无法解析安装提交'; return 1; }
     fi
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { _error '安装提交号无效'; return 1; }
     base="https://raw.githubusercontent.com/YOUIMARK/singbox-deploy/$ref"
