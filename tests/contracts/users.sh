@@ -48,6 +48,15 @@ users_contract() {
         (.policy.route_rules|length)==0 and (.policy.rule_sets|length)==0' "$SBD_REGISTRY"
     t_run 0 sbd_apply sbd_policy_rule route_rules add '' '{"port":[443],"action":"reject"}'
     t_assert '普通路由追加在限额保护之后' jq -e '(.route.rules|length)==3 and .route.rules[2].port!=null' "$SBD_CONFIG"
+    t_entry_save
+    t_run 0 sbd_dispatch 7 <<< $'3\n1\n\n0'
+    t_absent "$CASE_TMP/output" 'sbd-quota-'
+    t_entry_unchanged
+    t_run 0 sbd_dispatch 7 <<< $'3\n1\ny\n0'
+    t_contains "$CASE_TMP/output" '路由规则已删除'
+    t_assert '仅删除普通规则，保留全部限额保护' jq -e '
+        (.route.rules|length)==2 and all(.route.rules[]; .auth_user!=null)' "$SBD_CONFIG"
+    t_run 0 sbd_apply sbd_policy_rule route_rules add '' '{"port":[443],"action":"reject"}'
     t_run 0 user_change revoke "$guest" "$first"
     t_run 0 user_change release "$second"
     t_run 0 user_change delete "$guest"

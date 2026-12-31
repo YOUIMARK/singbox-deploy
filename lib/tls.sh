@@ -230,7 +230,7 @@ sbd_tls_provider_prompt() {
     done
     email="$SBD_REPLY"
     sbd_ui_options '[1] Cloudflare' '[2] AliDNS' '[3] ACME-DNS'
-    sbd_read_integer 'DNS-01 provider' 1 3 || return $?; choice="$SBD_REPLY"
+    sbd_read_choice 'DNS-01 provider' 3 || return $?; choice="$SBD_REPLY"
     case "$choice" in
         1)
             sbd_read_required 'Cloudflare API token' || return $?; token="$SBD_REPLY"
@@ -283,7 +283,7 @@ sbd_tls_material_prompt() {
 sbd_tls_remove_prompt() {
     local values id choice kind
     sbd_ui_options '[1] 共享 provider' '[2] PEM 证书资料'
-    sbd_read_integer '删除类型' 1 2 || return $?; choice="$SBD_REPLY"
+    sbd_read_choice '删除类型' 2 || return $?; choice="$SBD_REPLY"
     if [[ "$choice" = 1 ]]; then
         kind=provider; values=$(jq -c '.tls.providers // []' "$SBD_REGISTRY") || return 1
     else
@@ -291,8 +291,7 @@ sbd_tls_remove_prompt() {
     fi
     [[ "$values" != '[]' ]] || { sbd_info '暂无可删除的资料'; return 0; }
     sbd_policy_pick "$values" '选择资料' || return $?; id="$SBD_REPLY"
-    sbd_read_required '确认删除登记？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
+    sbd_confirm "确认移除 $id 的登记？" || return $?
     sbd_apply sbd_tls_remove "$kind" "$id" || return 1
     sbd_success '登记已移除；保留外部 PEM 和原生 ACME 缓存，自有旧材料随最近快照保留至下一次成功变更'
 }
@@ -313,7 +312,8 @@ sbd_tls_menu() {
             5) sbd_tls_remove_prompt ;;
         esac
         rc=$?
-        [[ "$rc" = 0 || "$rc" = 2 ]] || return 1
+        [[ "$rc" != 2 ]] || continue
+        [[ "$rc" = 0 ]] || return 1
         sbd_ui_pause "$page"
     done
 }

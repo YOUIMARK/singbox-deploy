@@ -14,8 +14,8 @@ parse_links() {
 }
 
 add_outbound() {
-    local link="$1" tag="$2" answer="${3:-n}"
-    t_run 0 sbd_outbound_add_prompt <<< "$link"$'\n'"$tag"$'\ny\n'"$answer"$'\n'
+    local link="$1" tag="$2"
+    t_run 0 sbd_outbound_add_prompt <<< "$link"$'\n'"$tag"$'\ny'
 }
 
 hy2_example_contract() {

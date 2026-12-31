@@ -14,6 +14,23 @@ commit_valid() {
     t_assert '当前事务收尾' test ! -e "$SBD_WORK/active"
     t_assert '保留最近恢复版本' test -f "$SBD_WORK/previous/journal.json"
 }
+policy_validation() {
+    t_seed
+    sbd_validate_schema() {
+        printf 'validate\n' >> "$CASE_TMP/checks"
+        ( . "$ROOT/lib/schema.sh" && sbd_validate_schema "$@" )
+    }
+    t_run 0 sbd_apply sbd_resolver_default strategy prefer_ipv4
+    t_assert '相同候选配置仅校验一次' test "$(wc -l < "$CASE_TMP/checks")" = 1
+    cp "$SBD_CONFIG" "$CASE_TMP/valid" || exit 1
+    late_change() {
+        sbd_resolver_default "$1" strategy prefer_ipv6 || return 1
+        cp "$ROOT/tests/fixtures/invalid-key.json" "$1/config.json"
+    }
+    t_run 1 sbd_apply late_change
+    t_assert '策略校验后的配置变化必须重新校验' test "$(wc -l < "$CASE_TMP/checks")" = 3
+    t_assert '拒绝发布无效配置' cmp "$SBD_CONFIG" "$CASE_TMP/valid"
+}
 manual_edit_source() {
     t_seed
     producer() { :; }
@@ -226,7 +243,7 @@ tidy_after_crash() {
 }
 lock_collision() {
     t_seed
-    mkdir -p -m 700 -- "$(dirname -- "$SBD_LOCK")" || exit 1
+    mkdir -p -- "$(dirname -- "$SBD_LOCK")" || exit 1
     exec {held}>"$SBD_LOCK" || exit 1
     flock -n "$held" || exit 1
     t_run 1 sbd_apply t_edit_debug
@@ -251,4 +268,5 @@ t_case '回滚完成后清理现场时遭 SIGKILL' cleanup_interrupted pending
 t_case '撤销互为逆操作，材料随最终持有者回收' history_materials
 t_case '配置整理先恢复其他会话的未完成事务' tidy_after_crash
 t_case '真实写锁冲突拒绝变更' lock_collision
+t_case '策略保存复用同一候选的校验，后续改动重新校验' policy_validation
 t_finish

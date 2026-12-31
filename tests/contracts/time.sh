@@ -6,7 +6,7 @@
 
 default_contract() {
     t_policy_seed
-    t_run 0 sbd_time_prompt <<< $'\ny'
+    t_run 0 sbd_time_prompt <<< ''
     t_absent "$CASE_TMP/output" 'NTP UDP 端口'
     t_absent "$CASE_TMP/output" '原生 NTP 同步间隔'
     t_absent "$CASE_TMP/output" '选择目标标识'

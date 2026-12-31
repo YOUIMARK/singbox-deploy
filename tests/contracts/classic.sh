@@ -49,7 +49,7 @@ vision_contract() {
 }
 cdn_origin_contract() {
     t_seed
-    t_run 0 sbd_entry_create_prompt <<< $'5\n127.0.0.1\n19505\ncdn.example.com\n\n\n/ws\n回源同步\n\ny'
+    t_run 0 sbd_entry_create_prompt <<< $'5\n127.0.0.1\n19505\ncdn.example.com\n\n\n/ws\n回源同步\n'
     t_assert '创建时回源端口等于监听端口' jq -e '.nodes[0].ingress.origin_port==19505' "$SBD_REGISTRY"
     t_run 0 sbd_apply sbd_entry_change "$(jq -r '.nodes[0].id' "$SBD_REGISTRY")" listen '{"listen":"127.0.0.1","listen_port":19610}'
     t_assert '改监听端口后回源端口跟随' jq -e '.nodes[0].ingress.origin_port==19610' "$SBD_REGISTRY"

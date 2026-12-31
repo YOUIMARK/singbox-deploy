@@ -163,13 +163,19 @@ preset_cleanup() {
 }
 menu_flow() {
     t_policy_seed
-    t_run 0 sbd_resolver_menu <<< $'4\ny\n0'
+    t_run 0 sbd_resolver_menu <<< $'4\n0'
     t_contains "$CASE_TMP/output" '当前 DNS: https://1.1.1.1/dns-query'
+    t_absent "$CASE_TMP/output" '[y/N]'
+    t_entry_save
+    t_run 0 sbd_resolver_menu <<< $'4\n0'
+    t_contains "$CASE_TMP/output" '无需修改'
+    t_entry_unchanged
     t_absent "$CASE_TMP/output" '恢复默认 DoH 竞速'
     t_absent "$CASE_TMP/output" 'DNS 上游 tag'
     t_absent "$CASE_TMP/output" 'TLS SNI'
     t_absent "$CASE_TMP/output" '上游连接方式'
-    t_run 0 sbd_resolver_menu <<< $'6\nbad/path\nhttps://dns.google/dns-query\nhttps://223.5.5.5/dns-query，https://8.8.8.8/dns-query\ny\n7\n3\ny\n0'
+    t_run 0 sbd_resolver_menu <<< $'6\nbad/path\nhttps://dns.google/dns-query\nhttps://223.5.5.5/dns-query，https://8.8.8.8/dns-query\n7\n3\n0'
+    t_absent "$CASE_TMP/output" '[y/N]'
     t_contains "$CASE_TMP/output" '域名 DoH 无法解析自身域名'
     t_contains "$CASE_TMP/output" '当前 DNS: https://223.5.5.5/dns-query, https://8.8.8.8/dns-query'
     t_assert '自定义菜单只保留 custom_dnsNN' jq -e '.dns.servers|map(.tag)==["custom_dns01","custom_dns02"]' "$SBD_CONFIG"
@@ -178,6 +184,12 @@ menu_flow() {
     t_run 0 sbd_resolver_menu <<< $'8\n0'
     t_absent "$CASE_TMP/output" 'DNS 高级设置'
     t_contains "$CASE_TMP/output" '"default_domain_resolver"'
+    t_entry_save
+    t_run 0 sbd_resolver_menu <<< $'2\n\n0'
+    t_contains "$CASE_TMP/output" '清除原有自定义 DNS 上游和规则？ [y/N]'
+    t_entry_unchanged
+    t_run 0 sbd_resolver_menu <<< $'2\nY\n0'
+    t_assert '确认后替换自定义上游' jq -e '.dns.final=="alidns"' "$SBD_CONFIG"
 }
 state_failure() {
     t_policy_seed
@@ -186,7 +198,7 @@ state_failure() {
         if [[ "${!#}" = "$SBD_STATE" && ! -e "$CASE_TMP/failed" ]]; then : > "$CASE_TMP/failed"; return 1; fi
         command mv "$@"
     }
-    t_run 1 sbd_resolver_menu <<< $'2\ny\n0'
+    t_run 1 sbd_resolver_menu <<< $'2\n0'
     t_assert '到达 state 提交失败边界' test -e "$CASE_TMP/failed"
     t_absent "$CASE_TMP/output" '[成功]'
     t_entry_unchanged
@@ -198,7 +210,7 @@ activation_failure() {
     sbd_service_restore() {
         if [[ ! -e "$CASE_TMP/failed" ]]; then : > "$CASE_TMP/failed"; _error '模拟服务启动失败'; return 1; fi
     }
-    t_run 1 sbd_resolver_menu <<< $'4\ny\n0'
+    t_run 1 sbd_resolver_menu <<< $'4\n0'
     t_assert '到达服务激活失败边界' test -e "$CASE_TMP/failed"
     t_absent "$CASE_TMP/output" '[成功]'
     t_entry_unchanged

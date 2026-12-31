@@ -67,10 +67,8 @@ single_node_contract() {
     t_contains "$CASE_TMP/output" "$first_link"
     t_contains "$CASE_TMP/output" "$second_link"
     t_entry_unchanged
-    t_run 0 sbd_entries_list <<< $'re\nn\n0\n'
-    t_absent "$CASE_TMP/output" '导出已重建'
-    t_entry_unchanged
-    t_run 0 sbd_entries_list <<< $'RE\ny\n0\n'
+    t_run 0 sbd_entries_list <<< $'RE\n0\n'
+    t_absent "$CASE_TMP/output" '[y/N]'
     t_contains "$CASE_TMP/output" '导出已重建'
     t_assert '列表内重建参与状态提交' jq -e --argjson before "$revision" '.revision==($before+1)' "$SBD_STATE"
 }

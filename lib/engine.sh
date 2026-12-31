@@ -495,27 +495,22 @@ sbd_engine_stage_remove() {
 }
 
 sbd_engine_install() (
-    local requested="$1" stage version backend rc=0 fresh=false
+    local requested="$1" stage version backend fresh=false
     sbd_directories || return 1
     [[ -e "$SBD_BINARY" ]] || fresh=true
     stage=$(mktemp -d "$SBD_WORK/download.XXXXXX") || { _error '创建下载暂存目录失败'; return 1; }
     trap 'sbd_engine_stage_remove "$stage" || exit 1' EXIT
     sbd_engine_fetch "$requested" "$stage" || return 1
     version=$(cat "$stage/version") || { _error '读取候选版本失败'; return 1; }
-    printf '将安装 sing-box %s；首次安装完成后自动启动，已有服务保持原运行态。\n' "$version"
-    if [[ "$version" != 1.14.* ]]; then sbd_info '跨 1.14 基线：请先核对官方 changelog；不自动迁移弃用配置，候选校验失败将取消'; fi
-    sbd_read_required '确认安装此稳定版本？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || { sbd_info '已取消核心安装'; return 2; }
+    sbd_info "正在安装 sing-box $version"
     backend=$(sbd_backend) || return 1
     if [[ "$backend" = openrc ]]; then sbd_engine_logrotate_ready || return 1; fi
-    sbd_engine_commit "$stage" || rc=$?
-    [[ "$rc" = 0 ]] || return 1
+    sbd_engine_commit "$stage" || return 1
     if [[ "$fresh" = true ]]; then
         sbd_engine_control restart || { _error '核心已提交，但首次启动失败；请检查上方错误'; return 1; }
-        sbd_success "核心 $version、匹配 Schema 与服务定义已提交并启动；未验证外网连通"
+        sbd_success "sing-box $version 已安装并启动"
     else
-        sbd_success "核心 $version、匹配 Schema 与服务定义已提交；未验证外网连通"
-        sbd_service_after_change || sbd_info '核心已提交，但服务尚未运行；按上方提示处理后客户端才能连接'
+        sbd_success "sing-box 已更新至 $version"
     fi
 )
 
@@ -560,30 +555,6 @@ sbd_engine_control() {
     sbd_success "$message"
 }
 
-# 配置提交后的后置条件：不把“配置已保存”当成“服务已生效”。
-# 运行中只说明加载方式；停止则明确告警并询问是否立即启动，避免客户端连不上却静默报成功。
-sbd_service_after_change() {
-    local state
-    state=$(sbd_service_state) || { _error '未确认服务运行态；配置已保存，但无法证明已生效'; return 1; }
-    case "$state" in
-        running)
-            sbd_info '服务运行中，新配置在提交时已重启加载'
-            ;;
-        stopped)
-            sbd_ui_message 33 注意 '配置已保存，但服务未启动，客户端目前无法连接'
-            if sbd_read_required '是否立即启动服务？输入 y 启动，其他输入跳过' && [[ "$SBD_REPLY" = y ]]; then
-                sbd_engine_control restart || { _error '服务启动失败；配置已保存但未生效'; return 1; }
-            else
-                sbd_info '服务仍未启动：可在 [10] 重启服务或 [19] sing-box 核心里启动'
-            fi
-            ;;
-        *)
-            _error '服务状态未知；配置已保存，但不代表已生效'
-            return 1
-            ;;
-    esac
-}
-
 sbd_uninstall_plan() {
     python3 -I "$SBD_APP/support/uninstall_plan.py" plan "$SBD_ROOT" "$1" "$SBD_COMMAND" "$SBD_LOCK" || { _error '不能生成已知自有资源清单'; return 1; }
 }
@@ -624,14 +595,18 @@ sbd_uninstall_locked() {
 }
 
 sbd_uninstall_menu() {
-    local mode plan
-    sbd_policy_pick '["keep","purge"]' '卸载模式（keep 保留数据，purge 清除可确认自有数据）' || return $?
-    mode="$SBD_REPLY"
+    local mode plan prompt
+    sbd_ui_menu '卸载 singbox-deploy' '[1] 卸载脚本和核心，保留数据' '[2] 卸载并清除托管数据' '[0] 返回'
+    sbd_read_integer '请选择' 0 2 || return $?
+    case "$SBD_REPLY" in
+        0) return 2 ;;
+        1) mode=keep; prompt='确认卸载脚本和核心，保留数据？' ;;
+        2) mode=purge; prompt='确认卸载并永久清除托管配置、节点和数据？' ;;
+    esac
     plan=$(sbd_uninstall_plan "$mode") || return 1
-    jq '{mode,files,trees}' <<< "$plan" || return 1
-    sbd_info "另将移除本部署服务、日志轮换和 $SBD_COMMAND；未知文件与外部文件保留。不可撤销清除的原生认证数据/文件接收不属于配置回滚"
-    sbd_read_required "输入 uninstall-$mode 确认，其他输入取消" || return $?
-    [[ "$SBD_REPLY" = "uninstall-$mode" ]] || return 2
+    jq -r '"将删除 \(.files|length) 个文件、\(.trees|length) 个目录"' <<< "$plan" || return 1
+    sbd_info "同时移除本部署服务、日志轮换和 $SBD_COMMAND，保留外部和未知文件"
+    sbd_confirm "$prompt" || return $?
     sbd_write_lock sbd_uninstall_locked "$mode" "$plan" || return 1
     # 由外层 console 消费，卸载后不再加载已删除的资源。
     # shellcheck disable=SC2034
@@ -643,6 +618,7 @@ sbd_engine_menu() {
     local choice version page rc
     while true; do
         sbd_ui_menu 'sing-box 核心管理' '@安装与更新' '[1] 安装/更新最新稳定版' '[2] 指定稳定版' '@服务控制' '[3] 启动/重启' '[4] 停止' '[5] 启用自启' '[6] 关闭自启' '[0] 返回'
+        sbd_info '选择版本即安装，首次安装自动启动，更新保留运行状态'
         page="$SBD_UI_PAGE"
         sbd_read_integer '请选择' 0 6 || return 0
         choice="$SBD_REPLY"
@@ -651,7 +627,8 @@ sbd_engine_menu() {
             1) sbd_engine_install latest ;;
             2)
                 while true; do
-                    sbd_read_required '稳定版本（如 1.14.10）' || return 0
+                    sbd_read_required '稳定版本（如 1.14.10，0 返回）' || return 0
+                    [[ "$SBD_REPLY" != 0 ]] || continue 2
                     if version=$(sbd_release_version "$SBD_REPLY"); then break; fi
                 done
                 sbd_engine_install "$version"
@@ -663,6 +640,6 @@ sbd_engine_menu() {
         esac
         rc=$?
         if [[ "$rc" != 0 && "$rc" != 2 ]]; then _error '核心操作未完成，请检查上方错误'; fi
-        sbd_ui_pause "$page"
+        [[ "$rc" = 2 ]] || sbd_ui_pause "$page"
     done
 }

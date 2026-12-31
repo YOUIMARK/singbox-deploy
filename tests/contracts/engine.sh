@@ -154,4 +154,19 @@ direct_controls() {
     t_contains "$CASE_TMP/output" '核心控制动作无效'
 }
 t_case '首页重启停止和自启直达真实加锁控制与复验' direct_controls
+install_menu() {
+    t_fresh
+    sbd_engine_fetch() { printf '%s\n' '1.14.10' > "$2/version"; }
+    sbd_backend() { printf 'systemd\n'; }
+    sbd_engine_commit() { printf 'commit\n' >> "$CASE_TMP/actions"; }
+    sbd_engine_control() { printf '%s\n' "$1" >> "$CASE_TMP/actions"; }
+    t_run 0 sbd_engine_menu <<< $'2\n0\n1\n0'
+    t_absent "$CASE_TMP/output" '[y/N]'
+    t_absent "$CASE_TMP/output" '十进制整数'
+    t_assert '指定版本可返回，选择最新版直接安装，已安装不强行启动' test "$(cat "$CASE_TMP/actions")" = commit
+    SBD_BINARY="$CASE_TMP/new-binary"
+    t_run 0 sbd_engine_menu <<< $'2\n1.14.10\n0'
+    t_assert '首次指定版本自动启动一次' test "$(cat "$CASE_TMP/actions")" = $'commit\ncommit\nrestart'
+}
+t_case '核心版本选择即安装，首次安装启动，更新保留状态' install_menu
 t_finish

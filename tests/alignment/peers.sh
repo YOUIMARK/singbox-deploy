@@ -80,7 +80,7 @@ wireguard_menu() {
     t_stopped
     local key input
     key=$(jq -r .private_key "$ROOT/tests/fixtures/endpoint-wireguard.json") || exit 1
-    input=$(printf '3\n10.0.0.2/24\n%s\n1420\npeer.example.com\n51820\n%s\n\n0.0.0.0/0,::/0\n25\nmenu-wg\ny\n0\n' "$key" "$key") || exit 1
+    input=$(printf '3\n10.0.0.2/24\n%s\n1420\npeer.example.com\n51820\n%s\n\n0.0.0.0/0,::/0\n25\nmenu-wg\n0\n' "$key" "$key") || exit 1
     t_run 0 sbd_peers_menu <<< "$input"
     t_absent "$CASE_TMP/output" "$key"
     t_absent "$CASE_TMP/output" 'peer 1/1'

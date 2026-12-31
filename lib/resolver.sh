@@ -47,20 +47,6 @@ sbd_resolver_change() {
     sbd_policy_finish "$stage"
 }
 
-sbd_resolver_unchanged() {
-    local address="$1" report
-    [[ -f "$SBD_CONFIG" && -f "$SBD_REGISTRY" ]] || return 1
-    report=$(python3 -I "$SBD_APP/support/dns_settings.py" unchanged "$SBD_CONFIG" "$SBD_REGISTRY" "$address") || return 1
-    jq -er '.unchanged' <<< "$report"
-}
-
-sbd_resolver_unchanged_custom() {
-    local address="$1" report
-    [[ -f "$SBD_CONFIG" && -f "$SBD_REGISTRY" ]] || return 1
-    report=$(python3 -I "$SBD_APP/support/dns_settings.py" unchanged-custom "$SBD_CONFIG" "$SBD_REGISTRY" "$address") || return 1
-    jq -er '.unchanged' <<< "$report"
-}
-
 sbd_resolver_summary() {
     local config="$SBD_CONFIG" report address strategy
     if [[ ! -f "$config" ]]; then
@@ -78,7 +64,7 @@ sbd_resolver_summary() {
 }
 
 sbd_resolver_menu() {
-    local choice page address value rc config label mode same route_only
+    local choice page address value config mode report route_only
     local -a options
     while true; do
         mode=normal
@@ -103,8 +89,7 @@ sbd_resolver_menu() {
             4) address=https://1.1.1.1/dns-query ;;
             5) address=https://8.8.8.8/dns-query ;;
             6)
-                sbd_info '仅支持 IP DoH（https://IP/dns-query，可多个用逗号分隔）；留空取消'
-                sbd_info '切换后会删除其他所有 DNS 上游和 DNS 规则；local DNS 会被覆盖，域名 DoH 无法解析自身域名'
+                sbd_info '格式 https://IP/dns-query，域名 DoH 无法解析自身域名'
                 while true; do
                     sbd_read_optional 'IP DoH 地址（多个用逗号分隔，留空取消）' || return 0; address="$SBD_REPLY"
                     [[ -n "$address" ]] || break
@@ -116,9 +101,6 @@ sbd_resolver_menu() {
                 sbd_ui_options '[1] 自动' '[2] IPv4 优先' '[3] IPv6 优先' '[4] 仅 IPv4' '[5] 仅 IPv6' '[0] 返回'
                 sbd_read_integer '解析策略' 0 5 || return 0
                 case "$SBD_REPLY" in 0) continue ;; 1) value=auto ;; 2) value=prefer_ipv4 ;; 3) value=prefer_ipv6 ;; 4) value=ipv4_only ;; 5) value=ipv6_only ;; esac
-                rc=0; sbd_policy_confirm || rc=$?
-                if [[ "$rc" = 2 ]]; then [[ "${SBD_UI_EOF:-false}" != true ]] || return 0; continue
-                elif [[ "$rc" != 0 ]]; then return 1; fi
                 sbd_apply sbd_resolver_default strategy "$value" || return 1
                 sbd_success '解析策略已更新'; sbd_ui_pause "$page"; continue ;;
             8)
@@ -131,41 +113,20 @@ sbd_resolver_menu() {
                 sbd_ui_options '[1] 使用本地解析结果' '[2] 仅用于路由，向支持的代理保留域名' '[0] 返回'
                 sbd_read_integer '解析方式' 0 2 || return 0
                 case "$SBD_REPLY" in 0) continue ;; 1) value=false ;; 2) value=true ;; esac
-                sbd_policy_confirm || continue
                 sbd_apply sbd_resolver_change route-only "$value" || return 1
                 sbd_success '代理目标解析方式已更新'; sbd_ui_pause "$page"; continue ;;
         esac
-        if [[ "$mode" = custom ]]; then
-            sbd_info "使用自定义 DNS: $address；仅保留 custom_dnsNN"
-            sbd_info '已自动添加并行查询和 custom_dns01 兜底预请求'
-            sbd_info '目标 IP 的证书必须包含该 IP；否则 TLS 校验会失败'
-        else
-            sbd_info "使用 DNS: $address；将只保留该 DNS 上游"
-            sbd_info '其他 DNS 上游和 DNS 规则会清空'
-        fi
-        same=1
-        if [[ "$mode" = custom ]]; then
-            sbd_resolver_unchanged_custom "$address" >/dev/null 2>&1 && same=0
-        else
-            sbd_resolver_unchanged "$address" >/dev/null 2>&1 && same=0
-        fi
-        if [[ "$same" = 0 ]] && sbd_check_config >/dev/null 2>&1; then
-            if [[ "$mode" = custom ]]; then
-                label='自定义 DNS'
-            else
-                case "$address" in
-                    local) label='系统 DNS' ;;
-                    *) label="$address" ;;
-                esac
+        if [[ -f "$SBD_CONFIG" ]]; then
+            report=$(python3 -I "$SBD_APP/support/dns_settings.py" preview "$SBD_CONFIG" "$SBD_REGISTRY" "$mode" "$address") || return 1
+            if jq -e '.unchanged' <<< "$report" >/dev/null; then
+                sbd_info '当前已使用此 DNS，无需修改'
+                sbd_ui_pause "$page"
+                continue
             fi
-            sbd_info "当前已是 $label；config.json 无需修改"
-            sbd_ui_pause "$page"
-            [[ "${SBD_UI_EOF:-false}" != true ]] || return 0
-            continue
+            if jq -e '.custom' <<< "$report" >/dev/null; then
+                sbd_confirm "切换到 $address 并清除原有自定义 DNS 上游和规则？" || continue
+            fi
         fi
-        rc=0; sbd_policy_confirm || rc=$?
-        if [[ "$rc" = 2 ]]; then [[ "${SBD_UI_EOF:-false}" != true ]] || return 0; continue
-        elif [[ "$rc" != 0 ]]; then return 1; fi
         if [[ "$mode" = custom ]]; then
             sbd_apply sbd_resolver_switch_custom "$address" || return 1
         else
@@ -173,6 +134,5 @@ sbd_resolver_menu() {
         fi
         sbd_success 'DNS 设置已更新'
         sbd_ui_pause "$page"
-        [[ "${SBD_UI_EOF:-false}" != true ]] || return 0
     done
 }

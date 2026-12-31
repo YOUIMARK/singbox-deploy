@@ -183,14 +183,14 @@ sbd_outbound_add_prompt() {
     sbd_info '一次可粘贴一条或多条链接；多条会自动识别，也支持 v2rayN 的 Base64 整段'
     sbd_version >/dev/null || return 1
     if [[ -f "$SBD_CONFIG" ]]; then
-        sbd_check_config || return 1
         config="$SBD_CONFIG"
     else
         config="$SBD_APP/presets/base.json"
     fi
     SBD_OUTBOUND_PREFETCH=''
     SBD_OUTBOUND_PREFETCH_SET=false
-    sbd_read_required '分享链接' || return $?
+    sbd_read_required '分享链接（0 返回）' || return $?
+    [[ "$SBD_REPLY" != 0 ]] || return 2
     sbd_outbound_read_links
     sbd_outbound_parse_batch "${SBD_OUTBOUND_INPUTS[@]}" || {
         SBD_OUTBOUND_PREFETCH=''
@@ -235,15 +235,12 @@ sbd_outbound_add_prompt() {
     else
         sbd_info "将添加 $count 个出口: $joined；不会修改默认路由，可在 [7] 分流设置中选择"
     fi
-    sbd_read_required '确认添加并按需重启？输入 y 确认，其他输入取消' || return $?
-    SBD_REPLY="${SBD_REPLY%$'\r'}"
-    [[ "$SBD_REPLY" = y ]] || return 2
+    sbd_confirm '确认添加出口？' || return $?
     sbd_apply sbd_outbound_add_many "$request" || return 1
     if ((count == 1)); then
         sbd_success "出口已添加: $joined；route.final 未改变"
     else
         sbd_success "已添加 $count 个出口: $joined；route.final 未改变"
     fi
-    sbd_service_after_change || sbd_info '出口已保存，但服务尚未运行；按上方提示处理后才会生效'
     sbd_ui_pause
 }

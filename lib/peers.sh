@@ -494,7 +494,9 @@ sbd_peer_cloudflare_token_from_input() {
 sbd_peer_token_prompt() {
     local value config input
     while true; do
-        sbd_read_required 'Cloudflare Tunnel token 或 cloudflared 命令' || return $?; input="$SBD_REPLY"
+        sbd_read_required 'Cloudflare Tunnel token 或 cloudflared 命令（0 返回）' || return $?
+        [[ "$SBD_REPLY" != 0 ]] || return 2
+        input="$SBD_REPLY"
         if ! sbd_peer_cloudflare_token_from_input "$input"; then
             _error '未识别到 token；请粘贴裸 token，或包含 --token / service install token 的命令'
             continue
@@ -526,7 +528,6 @@ sbd_peer_cloudflare_edit() {
     value=$(jq -c --arg tag "$tag" --rawfile token <(printf '%s' "$token") \
         '.inbounds[]? | select(.tag==$tag and .type=="cloudflared") | .token=$token' "$SBD_CONFIG") || { _error '读取现有隧道失败'; return 1; }
     [[ -n "$value" ]] || { _error '未找到该 Cloudflare Tunnel'; return 1; }
-    sbd_policy_confirm || return $?
     sbd_apply sbd_peer_change connectors replace "$tag" "$value" || return 1
     sbd_success 'Cloudflare Tunnel token 已更新'
 }
@@ -566,7 +567,10 @@ sbd_peers_menu() {
                     3) base=wireguard; sbd_peer_wireguard_prompt ;;
                     4) base=cloudflared; area=connectors; sbd_peer_cloudflare_prompt ;;
                 esac
-                rc=$?; [[ "$rc" = 0 ]] || return "$rc"; value="$SBD_PEER_VALUE"
+                rc=$?
+                [[ "$rc" != 2 ]] || continue
+                [[ "$rc" = 0 ]] || return "$rc"
+                value="$SBD_PEER_VALUE"
                 if [[ "$choice" = 2 ]]; then
                     tag=$(sbd_peer_tag_free warp) || return 1
                 else
@@ -576,30 +580,29 @@ sbd_peers_menu() {
                 fi
                 value=$(jq --arg tag "$tag" '. + {tag:$tag}' <<< "$value") || return 1 ;;
             5)
-                values=$(jq -c '[.policy.connectors[]?|select(.expected.type=="cloudflared")|{id,area:"connectors"}]' "$SBD_REGISTRY") || return 1
-                sbd_policy_pick "$values" '选择 Cloudflare Tunnel' || return $?; tag="$SBD_REPLY"
-                sbd_peer_cloudflare_edit "$tag" || return 1
+                values=$(jq -c '[.inbounds[]?|select(.type=="cloudflared" and .tag)|.tag]' "$SBD_CONFIG") || return 1
+                sbd_policy_pick "$values" '选择 Cloudflare Tunnel' || { [[ $? = 2 ]] && continue; return 1; }
+                tag="$SBD_REPLY"
+                sbd_peer_cloudflare_edit "$tag" || { [[ $? = 2 ]] && continue; return 1; }
                 sbd_ui_pause "$page"; continue ;;
             6)
-                values=$(jq -c '[.policy.endpoints[]?|select(.expected.type=="wireguard")|{id,area:"endpoints"}] + [.policy.connectors[]?|select(.expected.type=="cloudflared")|{id,area:"connectors"}]' "$SBD_REGISTRY") || return 1
-                sbd_policy_pick "$values" '选择隧道' || return $?; tag="$SBD_REPLY"
+                values=$(jq -c '[.endpoints[]?|select(.type=="wireguard" and .tag)|{id:.tag,area:"endpoints"}] + [.inbounds[]?|select(.type=="cloudflared" and .tag)|{id:.tag,area:"connectors"}]' "$SBD_CONFIG") || return 1
+                sbd_policy_pick "$values" '选择隧道' || { [[ $? = 2 ]] && continue; return 1; }
+                tag="$SBD_REPLY"
                 area=$(jq -er --arg tag "$tag" '.[]|select(.id==$tag)|.area' <<< "$values") || return 1
-                sbd_policy_confirm || return $?
+                sbd_confirm "确认删除隧道 $tag？" || continue
                 sbd_apply sbd_peer_change "$area" delete "$tag" || return 1
                 sbd_success '隧道已删除'; sbd_ui_pause "$page"; continue ;;
             7)
-                values=$(jq -c '[.policy.endpoints[]?|select(.expected.type=="wireguard")|.id]' "$SBD_REGISTRY") || return 1
-                sbd_policy_pick "$values" '选择 WireGuard / WARP' || return $?; tag="$SBD_REPLY"
+                values=$(jq -c '[.endpoints[]?|select(.type=="wireguard" and .tag)|.tag]' "$SBD_CONFIG") || return 1
+                sbd_policy_pick "$values" '选择 WireGuard / WARP' || { [[ $? = 2 ]] && continue; return 1; }
+                tag="$SBD_REPLY"
                 sbd_ui_options '[1] 开启按需连接' '[2] 关闭按需连接' '[0] 返回'
                 sbd_read_integer '连接方式' 0 2 || return 0
                 case "$SBD_REPLY" in 0) continue ;; 1) value=true ;; 2) value=false ;; esac
-                sbd_policy_confirm || continue
                 sbd_apply sbd_peer_change endpoints on_demand "$tag" "$value" || return 1
                 sbd_success '按需连接已更新'; sbd_ui_pause "$page"; continue ;;
         esac
-        if [[ "$choice" != 2 ]]; then
-            sbd_policy_confirm || return $?
-        fi
         sbd_apply sbd_peer_change "$area" add "$tag" "$value" || return 1
         sbd_success '隧道配置已保存'
         [[ "$choice" != 2 ]] || sbd_info "WARP tag: $tag；不会自动创建分流规则"

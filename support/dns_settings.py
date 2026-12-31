@@ -322,16 +322,19 @@ def switch_custom(config, registry, address):
     return []
 
 
-def unchanged(config, registry, address):
+def preview(config, registry, mode, address):
+    dns = config.get("dns", {})
+    servers = dns.get("servers", [])
+    preset = any(servers == [dict(parse_address(url), tag=tag)] for url, tag in PRESET_TAGS.items())
     candidate = copy.deepcopy(config)
-    switch(candidate, copy.deepcopy(registry), address)
-    return candidate == config
-
-
-def unchanged_custom(config, registry, address):
-    candidate = copy.deepcopy(config)
-    switch_custom(candidate, copy.deepcopy(registry), address)
-    return candidate == config
+    policy.reconcile(candidate, registry)
+    change = switch_custom if mode == "custom" else switch
+    change(candidate, registry, address)
+    # 核心格式化会省略空规则数组。
+    if not candidate["dns"].get("rules") and "rules" not in dns:
+        candidate["dns"].pop("rules", None)
+    return {"unchanged": candidate == config,
+            "custom": bool(dns.get("rules") or (servers and not preset))}
 
 
 def server_address(server):
@@ -393,20 +396,13 @@ def main():
             change = {"switch": switch, "switch-custom": switch_custom, "route-only": route_only}[command]
             removed = change(config, registry, address)
             result = {"config": config, "registry": registry, "removed": removed}
-        elif command == "unchanged":
-            config_path, registry_path, address = sys.argv[2:5]
+        elif command == "preview":
+            config_path, registry_path, mode, address = sys.argv[2:6]
             with open(config_path, encoding="utf-8") as stream:
                 config = json.load(stream)
             with open(registry_path, encoding="utf-8") as stream:
                 registry = json.load(stream)
-            result = {"unchanged": unchanged(config, registry, address)}
-        elif command == "unchanged-custom":
-            config_path, registry_path, address = sys.argv[2:5]
-            with open(config_path, encoding="utf-8") as stream:
-                config = json.load(stream)
-            with open(registry_path, encoding="utf-8") as stream:
-                registry = json.load(stream)
-            result = {"unchanged": unchanged_custom(config, registry, address)}
+            result = preview(config, registry, mode, address)
         else:
             raise ValueError("未知 DNS 操作")
         print(json.dumps(result, ensure_ascii=False))

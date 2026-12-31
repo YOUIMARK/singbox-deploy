@@ -131,7 +131,7 @@ rebuild_manual_port() {
     t_entry_add anytls
     t_patch_config '.inbounds[0].listen_port=22501'
     t_run 0 sbd_dispatch 16
-    t_run 0 sbd_dispatch 2 <<< $'r\ny\n0\n'
+    t_run 0 sbd_dispatch 2 <<< $'r\n0\n'
     t_contains "$CASE_TMP/output" '导出已重建'
     t_contains "$CASE_TMP/output" '2001:db8::10:22501'
     t_assert '重建后登记与客户端均使用当前监听端口' jq -e --slurpfile client "$SBD_EXPORTS/$NODE_ID.json" \

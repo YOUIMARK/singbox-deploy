@@ -4,17 +4,12 @@ sbd_policy_begin() {
     python3 -I "$SBD_APP/support/policy_records.py" align "$1" || { _error '策略登记与配置不一致，取消变更'; return 1; }
 }
 
-# 只重建暂存登记；提交和失败恢复仍交给现有事务。
+# reconcile 和 sync 只更新登记，保留核心已经格式化的配置原文。
 sbd_policy_reconcile() {
     local stage="$1" content
-    content=$(python3 -I "$SBD_APP/support/policy_records.py" reconcile "$stage") || return 1
+    content=$(python3 -I "$SBD_APP/support/policy_records.py" "${2:-reconcile}" "$stage") || return 1
     content=$(jq -c .registry <<< "$content") || return 1
     sbd_record_write "$stage/registry.json" "$content"
-}
-
-sbd_policy_sync_current() {
-    [[ -f "$SBD_CONFIG" ]] || return 0
-    sbd_check_config_tidy
 }
 
 sbd_policy_bundle() {
@@ -30,7 +25,8 @@ sbd_policy_bundle() {
 sbd_policy_finish() {
     sbd_prepare_config "$1" || return 1
     python3 -I "$SBD_APP/support/policy_records.py" refs "$1" || return 1
-    sbd_policy_bundle "$1" sync
+    sbd_policy_reconcile "$1" sync || return 1
+    cp -- "$1/config.json" "$1/checked.json"
 }
 
 sbd_policy_edit() {
@@ -249,8 +245,10 @@ sbd_rule_selection() {
 # 读取可多选的编号，非法输入重问；结果写入 SBD_REPLY（升序、去重、每行一个）。
 sbd_read_selection() {
     local label="$1" count="$2" picked
+    sbd_ui_options '[0] 返回'
     while true; do
         sbd_read_required "$label" || return $?
+        [[ "$SBD_REPLY" != 0 ]] || return 2
         if picked=$(sbd_rule_selection "$SBD_REPLY" "$count"); then
             SBD_REPLY="$picked"
             return 0
@@ -262,7 +260,7 @@ sbd_read_selection() {
 sbd_rule_set_prompt() {
     local pick source tag url path format base default origin value catalog count titles
     sbd_ui_options '[1] 常用规则集（预设目录）' '[2] 自定义链接' '[3] 本地文件' '[4] geosite 预设名称' '[5] geoip 预设名称'
-    sbd_read_integer '规则集来源' 1 5 || return $?
+    sbd_read_choice '规则集来源' 5 || return $?
     pick="$SBD_REPLY"
     source=remote
     case "$pick" in
@@ -310,7 +308,7 @@ sbd_rule_set_prompt() {
     if [[ -z "${format:-}" ]]; then
         if ! format=$(sbd_rule_extension "$base"); then
             sbd_ui_options '[1] source JSON' '[2] binary SRS'
-            sbd_read_integer '文件格式' 1 2 || return $?
+            sbd_read_choice '文件格式' 2 || return $?
             format=source; [[ "$SBD_REPLY" != 2 ]] || format=binary
         fi
     fi
@@ -341,13 +339,8 @@ sbd_rule_set_prompt() {
 }
 
 sbd_rule_add_flow() {
-    local rc tags
-    rc=0; sbd_rule_set_prompt || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
-    rc=0; sbd_policy_confirm || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
+    local tags
+    sbd_rule_set_prompt || return $?
     tags=$(jq -er 'map(.tag) | join(", ")' <<< "$SBD_SET_ENTRIES") || return 1
     sbd_apply sbd_rule_sets_add "$SBD_SET_ENTRIES" || return 1
     sbd_success "规则集 $tags 已添加；在 route.rules 中引用对应 tag 后生效"
@@ -355,9 +348,9 @@ sbd_rule_add_flow() {
 
 sbd_rule_set_remove() {
     local values tag count
-    values=$(jq -c '[.policy.rule_sets[]? | {id, area:"rule_sets"}]' "$SBD_REGISTRY") || return 1
+    values=$(sbd_route_rule_set_values "$SBD_CONFIG") || return 1
     [[ "$(jq length <<< "$values")" != 0 ]] || { _error '当前没有可管理的规则集'; return 1; }
-    sbd_policy_pick "$values" '选择要删除的规则集' || return $?
+    sbd_policy_pick "$values" '选择规则集（选中即删除）' || return $?
     tag="$SBD_REPLY"
     count=$(jq --arg tag "$tag" '[(.route.rules // [])[], (.dns.rules // [])[]] |
         [.. | objects | .rule_set? | select(.!=null) | if type=="array" then .[] else . end |
@@ -366,7 +359,6 @@ sbd_rule_set_remove() {
         _error "仍有 $count 条路由/DNS 规则引用 $tag；请先在 $SBD_CONFIG 删除这些规则"
         return 1
     fi
-    sbd_policy_confirm || return $?
     sbd_apply sbd_rule_set delete "$tag" || return 1
     sbd_success "规则集 $tag 已删除"
 }
@@ -487,7 +479,7 @@ sbd_route_match_type_prompt() {
     printf '   '; sbd_ui_item '[2] 自定义域名/IP'
     printf '   '; sbd_ui_item '[3] inbound'
     printf '\n'
-    sbd_read_integer '选择匹配方式' 1 3 || return $?
+    sbd_read_choice '选择匹配方式' 3 || return $?
     pick="$SBD_REPLY"
     SBD_ROUTE_MATCH_KIND="$pick"
 }
@@ -537,7 +529,7 @@ sbd_route_outbound_prompt() {
     done
     label='自定义出站（outbounds/endpoints，排除 direct、WARP、cloudflared）'
     sbd_ui_rows "[$index] $label" || return 1
-    sbd_read_integer '选择出口' 1 "$index" || return $?
+    sbd_read_choice '选择出口' "$index" || return $?
     pick="$SBD_REPLY"
     case "$pick" in
         1) SBD_ROUTE_ACTION='{"action":"route","outbound":"direct"}' ;;
@@ -566,45 +558,44 @@ sbd_route_rule_value() {
 }
 
 sbd_route_rule_add_flow() {
-    local config="$1" rc rule
+    local config="$1" rule
     [[ -f "$config" ]] || { _error '请先创建配置'; return 1; }
     sbd_info '向导支持规则集、域名/IP、inbound 和出口；其他匹配字段请直接编辑配置文件'
-    rc=0; sbd_route_match_type_prompt || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
-    rc=0; sbd_route_match_value_prompt "$config" || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
-    rc=0; sbd_route_outbound_prompt "$config" || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
+    sbd_route_match_type_prompt || return $?
+    sbd_route_match_value_prompt "$config" || return $?
+    sbd_route_outbound_prompt "$config" || return $?
     rule=$(sbd_route_rule_value "$SBD_ROUTE_MATCH" "$SBD_ROUTE_ACTION") || { _error '构造路由规则失败'; return 1; }
     sbd_info "新规则: $rule"
-    sbd_info '规则会追加到 route.rules 末尾；如需调整匹配顺序请编辑配置文件'
-    rc=0; sbd_policy_confirm || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
+    sbd_confirm '确认追加到路由规则末尾？' || return $?
     sbd_apply sbd_policy_rule route_rules add '' "$rule" || return 1
     sbd_success '路由规则已添加'
 }
 
+sbd_route_rule_delete() {
+    local stage="$1" index="$2" rule="$3" id
+    # 事务内已同步登记，只有位置和内容都与用户选中的规则一致时才删除。
+    id=$(jq -er --argjson i "$index" --argjson rule "$rule" '
+        .policy.route_rules[$i] | select(.expected == $rule) | .id' "$stage/registry.json") ||
+        { _error '路由规则已变化，请重新选择'; return 1; }
+    sbd_policy_rule "$stage" route_rules delete "$id"
+}
+
 sbd_route_rule_remove() {
-    local values count rules choice id
-    values=$(jq -c '[.policy.route_rules[]? as $rec | {id:$rec.id, index:$rec.index, rule:$rec.expected}]
-        | sort_by(.index)' "$SBD_REGISTRY") || return 1
-    count=$(jq 'length' <<< "$values") || return 1
+    local count rules choice rule
+    # 用户限额规则由用户管理维护，事务生成策略登记前也会剥离这些规则。
+    rules=$(jq -c '[.route.rules[]? | select(any(.rule_set | .. | strings; startswith("sbd-quota-")) | not)]' "$SBD_CONFIG") || return 1
+    count=$(jq 'length' <<< "$rules") || return 1
     if (( count == 0 )); then
         _error '当前没有路由规则'
         return 1
     fi
     sbd_info '选择当前配置中的路由规则'
-    rules=$(jq -c 'map(.rule)' <<< "$values") || return 1
     sbd_ui_numbered "$rules" || return 1
-    sbd_read_integer '选择要删除的路由规则' 1 "$count" || return $?
+    sbd_read_choice '选择要删除的路由规则' "$count" || return $?
     choice="$SBD_REPLY"
-    id=$(jq -r --argjson i "$((choice-1))" '.[$i].id' <<< "$values") || return 1
-    sbd_policy_confirm || return $?
-    sbd_apply sbd_policy_rule route_rules delete "$id" || return 1
+    sbd_confirm "确认删除列表中的第 $choice 条路由规则？" || return $?
+    rule=$(jq -ce --argjson i "$((choice-1))" '.[$i]' <<< "$rules") || return 1
+    sbd_apply sbd_route_rule_delete "$((choice-1))" "$rule" || return 1
     sbd_success '路由规则已删除'
 }
 
@@ -640,12 +631,9 @@ sbd_route_defaults() {
 }
 
 sbd_rule_defaults_prompt() {
-    local rc
     sbd_info '默认规则：sniff 嗅探、DNS 流量交给内置 DNS、resolve 域名解析、私网与规则集 reject drop'
     sbd_info '只补齐缺失的默认规则；已有自定义路由规则保留'
-    rc=0; sbd_policy_confirm || rc=$?
-    [[ "$rc" != 2 ]] || return 2
-    [[ "$rc" = 0 ]] || return 1
+    sbd_confirm '确认补齐默认路由规则？' || return $?
     sbd_apply sbd_route_defaults || return 1
     sbd_success '默认路由规则已补齐'
 }
@@ -656,7 +644,7 @@ sbd_policy_pick() {
     count=$(jq -er 'length' <<< "$values") || return 1
     (( count > 0 )) || { _error '暂无可选择对象'; return 1; }
     sbd_ui_numbered "$values" || return 1
-    sbd_read_integer "$label" 1 "$count" || return $?
+    sbd_read_choice "$label" "$count" || return $?
     SBD_REPLY=$(jq -er --argjson i "$((SBD_REPLY-1))" '.[$i]' <<< "$values") || return 1
 }
 
@@ -685,11 +673,6 @@ sbd_policy_target() {
     sbd_policy_pick "$values" '选择目标标识'
 }
 
-sbd_policy_confirm() {
-    sbd_read_required '确认提交并按需重启？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
-}
-
 sbd_rules_menu() {
     local choice rc page config
     while true; do
@@ -702,30 +685,20 @@ sbd_rules_menu() {
         [[ "$choice" != 0 ]] || return 0
         config="$SBD_CONFIG"; [[ -f "$config" ]] || config="$SBD_APP/presets/base.json"
         case "$choice" in
-            1) jq '.route.rules // []' "$config" || { _error '读取路由规则失败'; return 1; } ;;
-            2)
-                [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; continue; }
-                rc=0; sbd_route_rule_add_flow "$SBD_CONFIG" || rc=$?
-                [[ "$rc" = 2 ]] || sbd_ui_pause "$page"; continue ;;
-            3)
-                [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; continue; }
-                rc=0; sbd_route_rule_remove || rc=$?
-                [[ "$rc" = 2 ]] || sbd_ui_pause "$page"; continue ;;
-            4) jq '.dns.rules // []' "$config" || { _error '读取 DNS 规则失败'; return 1; } ;;
-            5) sbd_rule_set_list "$config" || return 1 ;;
-            6)
-                [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; continue; }
-                rc=0; sbd_rule_add_flow || rc=$?
-                [[ "$rc" = 2 ]] || sbd_ui_pause "$page"; continue ;;
-            7)
-                [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; continue; }
-                rc=0; sbd_rule_set_remove || rc=$?
-                [[ "$rc" = 2 ]] || sbd_ui_pause "$page"; continue ;;
-            8)
-                [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; continue; }
-                rc=0; sbd_rule_defaults_prompt || rc=$?
-                [[ "$rc" = 2 ]] || sbd_ui_pause "$page"; continue ;;
+            2|3|6|7|8) [[ -f "$SBD_CONFIG" ]] || { _error '请先创建配置'; sbd_ui_pause "$page"; continue; } ;;
         esac
+        rc=0
+        case "$choice" in
+            1) jq '.route.rules // []' "$config" || return 1 ;;
+            2) sbd_route_rule_add_flow "$config" || rc=$? ;;
+            3) sbd_route_rule_remove || rc=$? ;;
+            4) jq '.dns.rules // []' "$config" || return 1 ;;
+            5) sbd_rule_set_list "$config" || return 1 ;;
+            6) sbd_rule_add_flow || rc=$? ;;
+            7) sbd_rule_set_remove || rc=$? ;;
+            8) sbd_rule_defaults_prompt || rc=$? ;;
+        esac
+        [[ "$rc" != 2 ]] || continue
         sbd_ui_pause "$page"
     done
 }

@@ -53,7 +53,7 @@ route_only_contract() {
     fi
     t_patch_config '.route.rules=[{action:"sniff"},{protocol:"dns",action:"hijack-dns"},
         {action:"resolve",domain_suffix:"example.org"},{action:"resolve",strategy:"ipv4_only"}]'
-    t_run 0 sbd_resolver_menu <<< $'9\n2\ny\n0'
+    t_run 0 sbd_resolver_menu <<< $'9\n2\n0'
     t_contains "$CASE_TMP/output" '仅用于路由'
     t_run 0 sbd_apply sbd_resolver_switch 'https://8.8.8.8/dns-query,https://1.1.1.1/dns-query'
     t_assert '保留条件规则与全局策略，DNS 竞速不重复插入' jq -e '.route.rules | length==4 and
@@ -82,7 +82,7 @@ on_demand_contract() {
         t_entry_unchanged
         return
     fi
-    t_run 0 sbd_peers_menu <<< $'7\n1\n1\ny\n0'
+    t_run 0 sbd_peers_menu <<< $'7\n1\n1\n0'
     t_assert '只改目标端点按需连接' jq -e --slurpfile old "$ENTRY_SAVED/config" '
         .endpoints[0].on_demand and del(.endpoints[0].on_demand)==$old[0]' "$SBD_CONFIG" >/dev/null
     t_run 0 sbd_apply sbd_peer_change endpoints on_demand wg-fixture false

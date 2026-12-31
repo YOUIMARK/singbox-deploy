@@ -36,10 +36,10 @@ field_contract() {
 }
 edit_menu_contract() {
     t_fresh
-    sbd_entry_actions anytls edit > "$CASE_TMP/output" 2>&1 || exit 1
+    sbd_entry_actions anytls > "$CASE_TMP/output" 2>&1 || exit 1
     t_contains "$CASE_TMP/output" '[3] 修改客户端连接地址'
     t_absent "$CASE_TMP/output" '映射端口'
-    sbd_entry_hy2_actions > "$CASE_TMP/output" 2>&1 || exit 1
+    sbd_entry_actions hysteria2 > "$CASE_TMP/output" 2>&1 || exit 1
     t_contains "$CASE_TMP/output" '[4] 修改本地监听'
     t_absent "$CASE_TMP/output" '映射端口'
 }
@@ -91,11 +91,11 @@ hy2_management() {
     local id tag node
     id="$NODE_ID"
     tag=$(jq -r --arg id "$id" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY")
-    t_run 2 sbd_entry_change_prompt edit <<< $'2\n5\n1\n\n0\n'
+    t_run 2 sbd_entry_change_prompt <<< $'2\n5\n1\n0\n'
     t_contains "$CASE_TMP/output" '当前端口范围: 未启用'
-    t_run 2 sbd_entry_change_prompt edit <<< $'2\n5\n2\nabc\n20000-20100\ny\n0\n'
+    t_run 2 sbd_entry_change_prompt <<< $'2\n5\n2\nabc\n20000-20100\n0\n'
     t_absent "$CASE_TMP/output" '[5] Hysteria2 管理'
-    t_contains "$CASE_TMP/output" 'Hysteria2 节点管理'
+    t_contains "$CASE_TMP/output" '修改节点 — '
     t_contains "$CASE_TMP/output" '[5] 客户端端口跳跃'
     t_contains "$CASE_TMP/output" 'sing-box inbound 仍监听单端口'
     t_contains "$CASE_TMP/output" '端口范围格式'
@@ -110,7 +110,7 @@ hy2_management() {
         (.server_ports=="20000:20100" or .server_ports==["20000:20100"]) and (has("hop_interval")|not)' "$SBD_EXPORTS/$id.json"
     t_run 0 t_entry_uri hysteria2
     t_run 0 t_classic_uri
-    t_run 2 sbd_entry_change_prompt edit <<< $'2\n6\n2\n100\n25\ny\n0\n'
+    t_run 2 sbd_entry_change_prompt <<< $'2\n6\n2\n100\n25\n0\n'
     t_contains "$CASE_TMP/output" '[6] 上/下行带宽'
     t_assert '服务端带宽写入 inbound' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.up_mbps==100 and .down_mbps==25' "$SBD_CONFIG"
     t_assert '客户端带宽按相反方向镜像' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client.up_mbps==25 and .client.down_mbps==100' "$SBD_REGISTRY"
@@ -118,7 +118,7 @@ hy2_management() {
     t_assert '切回 BBR 双端清除带宽' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|(has("up_mbps") or has("down_mbps") or has("ignore_client_bandwidth"))|not' "$SBD_CONFIG"
     t_assert '切回 BBR 清除客户端带宽' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client|(has("up_mbps") or has("down_mbps"))|not' "$SBD_REGISTRY"
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
-    sbd_entry_hy2_manage_prompt "$node" 5 > "$CASE_TMP/bbr-view" 2>&1 <<< $'2' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 10 > "$CASE_TMP/bbr-view" 2>&1 <<< $'2' || exit 1
     t_contains "$CASE_TMP/bbr-view" '当前 BBR 档位: standard'
     t_assert 'BBR 子菜单生成档位动作' test "$SBD_HY2_ACTION" = hy2_bbr_profile -a "$SBD_HY2_REQUEST" = conservative
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_bbr_profile aggressive
@@ -138,8 +138,10 @@ hy2_management() {
     t_assert '多段混合跳跃范围按序保存' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|.client|.server_ports==["20000:20100","3050:3050"]' "$SBD_REGISTRY"
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
     SBD_HY2_VIEW=false
-    sbd_entry_hy2_manage_prompt "$node" 1 > "$CASE_TMP/hops-view" 2>&1 <<< $'1' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 5 > "$CASE_TMP/hops-view" 2>&1 <<< $'1' || exit 1
     t_contains "$CASE_TMP/hops-view" '当前端口范围: 20000-20100,3050'
+    t_run 2 sbd_entry_hy2_manage_prompt "$node" 5 <<< $'3\n'
+    t_contains "$CASE_TMP/output" '确认关闭客户端端口跳跃？ [y/N]'
     t_run 0 t_entry_uri hysteria2
     t_run 1 sbd_apply sbd_entry_change "$id" hy2_hops '{"server_ports":["20000:20100","bad"]}'
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_hops '{"server_ports":[]}'
@@ -150,13 +152,13 @@ hy2_management() {
     t_assert '反向代理伪装写入 inbound' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.masquerade=={type:"proxy",url:"https://www.amd.com/",rewrite_host:true}' "$SBD_CONFIG"
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
     SBD_HY2_VIEW=false
-    sbd_entry_hy2_manage_prompt "$node" 4 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 9 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
     t_contains "$CASE_TMP/masquerade-view" '当前伪装: proxy → https://www.amd.com/（重写 Host）'
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_masquerade '{"type":"string","status_code":200,"content":"welcome"}'
     t_assert '字符串伪装写入 inbound' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.masquerade=={type:"string",status_code:200,content:"welcome"}' "$SBD_CONFIG"
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
     SBD_HY2_VIEW=false
-    sbd_entry_hy2_manage_prompt "$node" 4 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 9 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
     t_contains "$CASE_TMP/masquerade-view" '当前伪装: string → HTTP 200：welcome'
     t_run 1 sbd_apply sbd_entry_change "$id" hy2_masquerade '{"type":"proxy","url":"ftp://www.amd.com/"}'
     t_run 1 sbd_apply sbd_entry_change "$id" hy2_masquerade '{"type":"string","content":""}'
@@ -165,9 +167,10 @@ hy2_management() {
     t_assert '关闭伪装清除 inbound' jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|has("masquerade")|not' "$SBD_CONFIG"
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
     SBD_HY2_VIEW=false
-    sbd_entry_hy2_manage_prompt "$node" 4 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 9 > "$CASE_TMP/masquerade-view" 2>&1 <<< $'1' || exit 1
+    t_assert '查看伪装不进入保存流程' test "$SBD_HY2_VIEW" = true
     t_contains "$CASE_TMP/masquerade-view" '当前伪装: 未启用'
-    t_run 2 sbd_entry_change_prompt edit <<< $'2\n9\n1\n\n0\n'
+    t_run 2 sbd_entry_change_prompt <<< $'2\n9\n1\n0\n'
     t_contains "$CASE_TMP/output" '当前伪装: 未启用'
     t_run 0 sbd_check_config
 }
@@ -179,7 +182,7 @@ hy2_paired_bandwidth() {
     tag=$(jq -r --arg id "$id" '.nodes[]|select(.id==$id)|.inbound_tag' "$SBD_REGISTRY") || exit 1
     t_patch_config --arg tag "$tag" '(.inbounds[]|select(.tag==$tag)).ignore_client_bandwidth=true'
     node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || exit 1
-    sbd_entry_hy2_manage_prompt "$node" 2 > "$CASE_TMP/prompt" 2>&1 <<< $'2\n100\n25' || exit 1
+    sbd_entry_hy2_manage_prompt "$node" 6 > "$CASE_TMP/prompt" 2>&1 <<< $'2\n100\n25' || exit 1
     t_assert '带宽菜单进入双端同步' test "$SBD_HY2_ACTION" = hy2_bandwidth_sync
     t_assert '一次录入服务器上下行' jq -e '.=={up_mbps:100,down_mbps:25}' <<< "$SBD_HY2_REQUEST"
     t_run 0 sbd_apply sbd_entry_change "$id" hy2_server_bandwidth '{"up_mbps":100,"down_mbps":25}'
@@ -196,7 +199,8 @@ hy2_paired_bandwidth() {
 }
 create_prompt_contract() {
     t_seed
-    t_run 0 sbd_entry_create_prompt <<< $'2\n127.0.0.1\n019501\nexample.com\n菜单节点\nfixture-password\n3\nnode.example.com\n2\ny'
+    t_run 0 sbd_entry_create_prompt <<< $'2\n127.0.0.1\n019501\nexample.com\n菜单节点\nfixture-password\n3\nnode.example.com\n2'
+    t_absent "$CASE_TMP/output" '[y/N]'
     t_contains "$CASE_TMP/output" '[1] Hysteria2'
     t_contains "$CASE_TMP/output" '[3] AnyReality'
     t_absent "$CASE_TMP/output" '（UDP）'
@@ -223,7 +227,7 @@ custom_certificate_prompt_contract() {
     t_seed
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=custom.example.com \
         -addext subjectAltName=DNS:custom.example.com -keyout "$CASE_TMP/custom-key.pem" -out "$CASE_TMP/custom-cert.pem" >/dev/null 2>&1 || exit 1
-    t_run 0 sbd_entry_create_prompt <<< $'2\n127.0.0.1\n019502\ncustom.example.com\n自定义证书节点\nfixture-password\n4\ncustom.example.com\n'"$CASE_TMP/custom-cert.pem"$'\n'"$CASE_TMP/custom-key.pem"$'\n1\ny'
+    t_run 0 sbd_entry_create_prompt <<< $'2\n127.0.0.1\n019502\ncustom.example.com\n自定义证书节点\nfixture-password\n4\ncustom.example.com\n'"$CASE_TMP/custom-cert.pem"$'\n'"$CASE_TMP/custom-key.pem"$'\n1'
     t_contains "$CASE_TMP/output" '[4] 自定义证书'
     t_assert '向导导入自定义证书并登记来源' jq -e '.tls.certificates|length==1 and .[0].kind=="import" and .[0].server_name=="custom.example.com"' "$SBD_REGISTRY"
     t_assert '导入证书直接引用外部路径且不登记受管目录' jq -e --arg cert "$CASE_TMP/custom-cert.pem" --arg key "$CASE_TMP/custom-key.pem" '.tls.certificates[0] | .certificate_path==$cert and .key_path==$key and .directory==""' "$SBD_REGISTRY"
@@ -446,7 +450,7 @@ batch_create_contract() {
     local final before id
     final=$(jq -r '.route.final' "$SBD_CONFIG") || exit 1
     t_entry_save
-    t_run 2 sbd_entry_create_prompt <<< $'8\n2\n127.0.0.1\n19601\nexample.com\n\n3\nnode.example.com\n2\nn'
+    t_run 2 sbd_entry_create_prompt <<< $'8\n2\n127.0.0.1\n19601\nexample.com\n\n0'
     t_contains "$CASE_TMP/output" '[8] 批量创建'
     t_entry_unchanged
     t_assert '取消批量创建不产生修订' jq -e '.revision==0' "$SBD_STATE"
@@ -458,7 +462,7 @@ batch_create_contract() {
     t_run 2 sbd_entry_create_prompt <<< $'8\n2,2'
     t_contains "$CASE_TMP/output" '且不能重复'
     t_entry_unchanged
-    t_run 1 sbd_entry_create_prompt <<< $'8\n5\n127.0.0.1\n19611\nexample.com\n\ny'
+    t_run 1 sbd_entry_create_prompt <<< $'8\n5\n127.0.0.1\n19611\nexample.com\n'
     t_contains "$CASE_TMP/output" 'WS CDN 不支持批量创建'
     t_contains "$CASE_TMP/output" '失败项:'
     t_contains "$CASE_TMP/output" '批量创建没有成功项'
@@ -466,9 +470,10 @@ batch_create_contract() {
 
     t_entry_add anytls
     before="$NODE_ID"
-    t_run 0 sbd_entry_create_prompt <<< $'8\n2,4\n::1\n19501 19621\nexample.com\n批量\n3\nnode.example.com\n2\ny'
+    t_run 0 sbd_entry_create_prompt <<< $'8\n2,4\n::1\n19501 19621\nexample.com\n批量\n3\nnode.example.com\n2'
     t_contains "$CASE_TMP/output" 'tag 冲突，已使用 anytls-19501-2'
     t_contains "$CASE_TMP/output" '批量创建完成: 成功 2 项，失败 0 项'
+    t_assert '批量只提示一次服务停止' test "$(grep -c '服务仍处于停止状态' "$CASE_TMP/output")" = 1
     t_assert '原节点保留' jq -e --arg id "$before" '[.nodes[].id]|index($id)!=null' "$SBD_REGISTRY"
     t_assert '重复端口使用自动 tag 后缀' jq -e '[.inbounds[].tag]|index("anytls-19501-2")!=null and index("ss-19621")!=null' "$SBD_CONFIG"
     t_assert 'Shadowsocks 批量默认算法与双栈监听' jq -e '.inbounds[]|select(.tag=="ss-19621")|.method=="aes-256-gcm" and (has("network")|not)' "$SBD_CONFIG"
@@ -502,7 +507,7 @@ while os.getppid() == parent:
         wait "$holder" 2>/dev/null || true
         exit 1
     fi
-    t_run 0 sbd_entry_create_prompt <<< $'8\n4,2\n127.0.0.1\n19641 19631\nexample.com\n\n3\nnode.example.com\n2\ny'
+    t_run 0 sbd_entry_create_prompt <<< $'8\n4,2\n127.0.0.1\n19641 19631\nexample.com\n\n3\nnode.example.com\n2'
     kill "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
     t_contains "$CASE_TMP/output" '批量创建完成: 成功 1 项，失败 1 项'
@@ -530,4 +535,43 @@ t_case '恢复默认路由规则后 Tunnel 仍紧跟 sniff' reality_tunnel_defau
 t_case '两个 Tunnel 节点规则互不误判' reality_tunnel_two_nodes_contract
 t_case '编辑自身时监听地址重叠不误判冲突，其他入口仍判冲突' listen_overlap_contract
 t_case '首页空列表明确提示、坏登记不冒充没有节点' empty_list_contract
+node_menu_delete() {
+    t_seed
+    t_entry_add anytls
+    local first="$NODE_ID" last revision
+    t_entry_add shadowsocks
+    t_entry_add vmess_ws
+    last="$NODE_ID"
+    t_run 2 sbd_dispatch 3 <<< $'1\n5\n0\n1\n新名字\n3\nexample.org\n0\n0'
+    t_contains "$CASE_TMP/output" '修改节点 — 新名字'
+    t_assert '取消 TLS 后能在当前节点连续修改' jq -e '.nodes[0].client.server=="example.org"' "$SBD_REGISTRY"
+    t_absent "$CASE_TMP/output" '[y/N]'
+    t_assert '改名直接保存' jq -e '.nodes[0].name=="新名字"' "$SBD_REGISTRY"
+    t_entry_save
+    t_run 2 sbd_dispatch 4 <<< $'a\n'
+    t_contains "$CASE_TMP/output" '确认删除以上 3 个节点？ [y/N]'
+    t_run 2 sbd_dispatch 4 <<< $'1,4\n0'
+    t_run 2 sbd_dispatch 4 <<< $'1-3\nn'
+    t_entry_unchanged
+    revision=$(jq '.revision' "$SBD_STATE")
+    t_run 0 sbd_dispatch 4 <<< $'1，3,1\nY'
+    t_assert '按显示编号去重删除，保留未选节点' jq -e '[.nodes[].profile]==["shadowsocks"]' "$SBD_REGISTRY"
+    t_assert '多选只提交一次' jq -e --argjson n "$revision" '.revision==$n+1' "$SBD_STATE"
+    t_assert '清掉所选导出' test ! -e "$SBD_EXPORTS/$first.txt" -a ! -e "$SBD_EXPORTS/$last.txt"
+    t_run 0 sbd_dispatch 4 <<< 1
+    t_absent "$CASE_TMP/output" '[y/N]'
+    t_assert '单个编号立即删除' jq -e '.nodes==[]' "$SBD_REGISTRY"
+}
+node_menu_rollback() {
+    t_seed
+    t_entry_add anytls
+    t_entry_add shadowsocks
+    t_patch_config '.route.rules=[{inbound:.inbounds[-1].tag,action:"route",outbound:"direct"}]'
+    t_entry_save
+    t_run 1 sbd_dispatch 4 <<< $'a\ny'
+    t_contains "$CASE_TMP/output" '仍被路由或其他入口引用'
+    t_entry_unchanged
+}
+t_case '首页改名、单删直达，多选去重后一次提交，取消不写入' node_menu_delete
+t_case '全删遇到引用冲突时整批回滚' node_menu_rollback
 t_finish

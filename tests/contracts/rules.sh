@@ -114,7 +114,7 @@ route_input_contract() {
 }
 menu_add_remote() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n2\nhttps://example.com/geosite-cn.srs\n\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n2\nhttps://example.com/geosite-cn.srs\n\n0'
     t_contains "$CASE_TMP/output" '规则集 geosite-cn 已添加'
     t_assert '菜单添加远端规则集并写显式 HTTP client' jq -e '.route.rule_set[0] | .type=="remote" and .tag=="geosite-cn" and (.format // "binary")=="binary" and .url=="https://example.com/geosite-cn.srs" and .update_interval=="24h0m0s" and .http_client=={version:2}' "$SBD_CONFIG"
     t_assert '远端规则集启用核心缓存' jq -e '.experimental.cache_file.enabled==true and (.experimental.cache_file.path|endswith("/cache.db"))' "$SBD_CONFIG"
@@ -124,7 +124,7 @@ menu_add_remote() {
 }
 menu_add_remote_default_exclamation() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n2\nhttps://example.com/geosite/category-ai-!cn.srs\n\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n2\nhttps://example.com/geosite/category-ai-!cn.srs\n\n0'
     t_contains "$CASE_TMP/output" '规则集 category-ai-!cn 已添加'
     t_assert '自定义链接默认名称保留感叹号' jq -e '
         .route.rule_set[0] | .tag=="category-ai-!cn"
@@ -132,7 +132,7 @@ menu_add_remote_default_exclamation() {
 }
 menu_add_preset() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n1\n4\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n1\n4\n0'
     t_contains "$CASE_TMP/output" '规则集 geosite-cn 已添加'
     t_assert '预设目录写入 MetaCubeX 规则集地址' jq -e '.route.rule_set[0] | .tag=="geosite-cn" and .url=="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs" and (.format // "binary")=="binary" and .update_interval=="24h0m0s"' "$SBD_CONFIG"
     t_assert '目录中的规则统一来自 MetaCubeX' jq -e '
@@ -140,7 +140,7 @@ menu_add_preset() {
 }
 menu_add_named_preset() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n4\nGEOSITE:OpenAI, github, openai\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n4\nGEOSITE:OpenAI, github, openai\n0'
     t_contains "$CASE_TMP/output" '规则集 geosite-openai, geosite-github 已添加'
     t_assert '预设名称映射到 MetaCubeX 并去重' jq -e '
         [.route.rule_set[] | {tag,url,format:(.format // "binary"),update_interval,http_client}] == [
@@ -152,7 +152,7 @@ menu_add_named_preset() {
 }
 menu_add_named_preset_exclamation() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n4\ncategory-ai-!cn\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n4\ncategory-ai-!cn\n0'
     t_contains "$CASE_TMP/output" '规则集 geosite-category-ai-!cn 已添加'
     t_assert '预设名称中的感叹号保留到 tag 与地址' jq -e '
         .route.rule_set[0] | .tag=="geosite-category-ai-!cn"
@@ -161,7 +161,7 @@ menu_add_named_preset_exclamation() {
 }
 menu_add_geoip_preset() {
     t_policy_seed
-    t_run 0 sbd_rules_menu <<< $'6\n5\nGEOIP:CN, private, cn\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'6\n5\nGEOIP:CN, private, cn\n0'
     t_contains "$CASE_TMP/output" '规则集 geoip-cn, geoip-private 已添加'
     t_assert 'GeoIP 预设映射到 MetaCubeX 并去重' jq -e '
         [.route.rule_set[] | {tag,url,format:(.format // "binary"),update_interval,http_client}] == [
@@ -179,7 +179,7 @@ menu_delete_referenced() {
     t_contains "$CASE_TMP/output" '仍有 1 条路由/DNS 规则引用 inline-domains'
     t_entry_unchanged
     t_run 0 sbd_apply sbd_policy_rule route_rules delete "$(t_policy_id route_rules)"
-    t_run 0 sbd_rules_menu <<< $'7\n1\ny\n0'
+    t_run 0 sbd_rules_menu <<< $'7\n1\n0'
     t_contains "$CASE_TMP/output" '规则集 inline-domains 已删除'
     t_assert '删除后不再保留原生规则集' jq -e '(.route.rule_set // [])==[]' "$SBD_CONFIG"
 }
@@ -262,11 +262,18 @@ menu_delete_route_rule() {
     first=$(t_policy_id route_rules) || exit 1
     t_run 0 sbd_apply sbd_policy_rule route_rules add '' '{"domain":"b.example","action":"route","outbound":"direct"}'
     t_patch_config '.route.rules += [{domain:"manual.example",action:"route",outbound:"direct"}]'
-    t_run 0 sbd_rules_menu <<< $'3\n1\ny\n0'
+    t_entry_save
+    t_run 0 sbd_dispatch 7 <<< $'3\n3\n\n0'
+    t_contains "$CASE_TMP/output" 'manual.example'
+    t_entry_unchanged
+    t_run 1 sbd_apply sbd_route_rule_delete 0 '{"domain":"b.example","action":"route","outbound":"direct"}'
+    t_contains "$CASE_TMP/output" '路由规则已变化'
+    t_entry_unchanged
+    t_run 0 sbd_dispatch 7 <<< $'3\n1\nY\n0'
     t_contains "$CASE_TMP/output" '[1] {"domain":"a.example"'
     t_absent "$CASE_TMP/output" '位置'
     t_contains "$CASE_TMP/output" '路由规则已删除'
-    t_absent "$CASE_TMP/output" 'manual.example'
+    t_contains "$CASE_TMP/output" 'manual.example'
     t_assert '只删除托管规则并保留手工规则' jq -e '
         [.route.rules[].domain] == ["b.example","manual.example"]' "$SBD_CONFIG"
     t_assert '剩余托管登记索引同步下移' jq -e --arg first "$first" '

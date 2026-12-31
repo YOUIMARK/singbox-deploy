@@ -21,9 +21,12 @@ u_seed() {
 uninstall_keep() {
     u_seed
     printf 'unknown user file\n' > "$SBD_APP/user-notes.txt" || exit 1
-    local plan
-    plan=$(sbd_uninstall_plan keep) || exit 1
-    t_run 0 sbd_write_lock sbd_uninstall_locked keep "$plan"
+    t_run 2 sbd_dispatch 20 <<< 0
+    t_run 2 sbd_dispatch 20 <<< $'2\n'
+    t_contains "$CASE_TMP/output" '永久清除托管配置、节点和数据？ [y/N]'
+    t_assert '取消卸载保留管理器' test -L "$SBD_COMMAND"
+    t_run 0 sbd_dispatch 20 <<< $'1\nY'
+    t_assert '卸载后退出菜单' test "$SBD_EXIT_MENU" = true
     t_assert '保留原路径配置和数据' test -s "$SBD_CONFIG"
     t_assert '保留模式保留配置目录' test -d "$SBD_CONF_DIR"
     t_assert '服务定义和命令已删除' test ! -e "$CASE_TMP/etc/service"
@@ -133,7 +136,7 @@ uninstall_retry_lock_first() {
     cp "$SBD_APP/support/uninstall_plan.py" "$SBD_WORK/uninstall-helper.py" || exit 1
     plan=$(jq '.ready=true' <<< "$plan") || exit 1
     printf '%s\n' "$plan" > "$SBD_STATE_DIR/uninstall.json" || exit 1
-    mkdir -p -m 700 -- "$SBD_ROOT/run" || exit 1
+    mkdir -p -- "$SBD_ROOT/run" || exit 1
     exec {held}>"$SBD_LOCK" || exit 1
     flock -n "$held" || exit 1
     t_run 1 python3 -I "$SBD_WORK/uninstall-helper.py" apply "$SBD_STATE_DIR/uninstall.json"

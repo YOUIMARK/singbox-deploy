@@ -339,9 +339,11 @@ sbd_apply_locked() {
     revision=$(sbd_integer "$revision" 0 999999998) || { _error '旧修订号无效'; sbd_work_remove "$dir"; return 1; }
     # 提前登记恢复源，使候选使用的独立材料也能在中断后回收；活跃配置尚未改变。
     sbd_snapshot "$dir" "$runtime" || { _error '快照失败，未替换活跃事实；保留现场'; return 1; }
+    # 策略编辑已校验过格式化结果。重新附加用户或后续步骤改了配置时再校验。
     if ! ( sbd_users_stage strip "$stage" && sbd_policy_reconcile "$stage" &&
             "$callback" "$stage" "$@" && sbd_users_stage attach "$stage" ) ||
-        ! sbd_records_check "$stage" || ! sbd_prepare_config "$stage"; then
+        ! sbd_records_check "$stage" ||
+        ! { cmp -s -- "$stage/checked.json" "$stage/config.json" || sbd_prepare_config "$stage"; }; then
         _error '候选生成或校验失败，活跃事实未变更'
         sbd_material_cleanup "$dir/journal.json" created_materials || return 1
         sbd_work_remove "$dir"
@@ -375,7 +377,10 @@ sbd_apply_locked() {
     if ! sbd_record_write "$stage/state.json" "$content" || ! sbd_atomic_file "$stage/state.json" "$SBD_STATE"; then
         sbd_apply_abort; return 1
     fi
-    sbd_accept
+    sbd_accept || return 1
+    if [[ "$runtime" = stopped && "$config_changed" = true && "${SBD_NOTIFY_STOPPED:-true}" = true ]]; then
+        sbd_info '配置已保存，服务仍处于停止状态，可在首页 [10] 启动'
+    fi
 }
 
 sbd_apply() { sbd_write_lock sbd_apply_locked "$@"; }

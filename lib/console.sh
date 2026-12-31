@@ -7,10 +7,28 @@ sbd_terminal() {
     return 1
 }
 
+# VERSION 可能跨多个提交不变，按发布摘要比较，更新也固定在同一提交。
+sbd_update_ref() (
+    local stage ref
+    . "$SBD_APP/install.sh" || return 1
+    stage=$(mktemp -d "$SBD_WORK/update.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    ref=$(sbd_install_commit "$stage") || { _error '无法查询管理器版本'; return 1; }
+    sbd_install_fetch "https://raw.githubusercontent.com/YOUIMARK/singbox-deploy/$ref/SHA256SUMS" "$stage/SHA256SUMS" || return 1
+    if cmp -s "$stage/SHA256SUMS" "$SBD_APP/SHA256SUMS" &&
+        (cd "$SBD_APP" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+        return 0
+    fi
+    printf '%s\n' "$ref"
+)
+
 sbd_update_script() {
-    sbd_info '下载当前 main 的发布清单并成组更新管理器；不自动更新核心'
-    sbd_policy_confirm || return $?
-    bash "$SBD_APP/install.sh" --update --no-menu || return 1
+    local ref
+    sbd_info '正在检查脚本更新…'
+    ref=$(sbd_update_ref) || return 1
+    [[ -n "$ref" ]] || { sbd_success '脚本已是最新版本'; return 0; }
+    sbd_confirm "更新脚本到 ${ref:0:8}（保留当前核心）？" || return $?
+    SBD_INSTALL_REF="$ref" bash "$SBD_APP/install.sh" --update --no-menu || return 1
     sbd_success '管理器已更新，请重新运行 sd'
     SBD_EXIT_MENU=true
 }
@@ -89,20 +107,20 @@ sbd_dispatch() {
     case "$1" in
         1) sbd_entry_create_prompt ;;
         2) sbd_entries_list ;;
-        3) sbd_entry_change_prompt edit ;;
-        4) sbd_entry_change_prompt delete ;;
+        3) sbd_entry_change_prompt ;;
+        4) sbd_entry_delete_prompt ;;
         5) sbd_outbound_add_prompt ;;
-        6) sbd_policy_sync_current || sbd_info '自动同步未完成；仍可查看配置，保存更改时会重新校验'; sbd_resolver_menu ;;
-        7) sbd_policy_sync_current || sbd_info '自动同步未完成；仍可查看配置，保存更改时会重新校验'; sbd_rules_menu ;;
+        6) sbd_resolver_menu ;;
+        7) sbd_rules_menu ;;
         8) sbd_tls_menu ;;
-        9) sbd_policy_sync_current || sbd_info '自动同步未完成；仍可查看配置，保存更改时会重新校验'; sbd_peers_menu ;;
+        9) sbd_peers_menu ;;
         10) sbd_engine_control restart ;;
         11) sbd_engine_control stop ;;
         12) sbd_status ;;
         13) sbd_observe_logs ;;
         14) sbd_engine_control enable ;;
         15) sbd_engine_control disable ;;
-        16) sbd_check_config_tidy && sbd_success 'Schema 与核心检查通过；未验证网络连通' ;;
+        16) sbd_check_config_tidy ;;
         17) sbd_observe_menu ;;
         18) sbd_update_script ;;
         19) sbd_engine_menu ;;
@@ -116,7 +134,7 @@ sbd_console() {
     local choice page rc
     while true; do
         sbd_ui_begin 'sing-box 部署管理脚本 (singbox-deploy)' true || return 1
-        sbd_status brief || _error '状态摘要读取不完整；仍可选择检查或维护，不将未知状态当作停止'
+        sbd_status brief || _error '状态读取不完整，可用 [12] 查看详情'
         sbd_ui_options --compact --zero-separate '@节点管理' '[1] 添加节点' '[2] 查看节点' '[3] 修改节点' '[4] 删除节点' '[5] 添加出口' '[21] 用户管理' \
             '@网络设置' '[6] DNS 设置' '[7] 分流设置' '[8] 证书管理' '[9] 隧道管理' \
             '@服务控制' '[10] 重启服务' '[11] 停止服务' '[12] 查看状态' '[13] 查看日志' '[14] 启用自启' '[15] 关闭自启' \
@@ -128,7 +146,7 @@ sbd_console() {
         [[ "$choice" != 0 ]] || return 0
         if sbd_dispatch "$choice"; then
             # 卸载/更新会替换或删除当前入口，返回菜单已无意义。
-            if [[ "${SBD_EXIT_MENU:-false}" = true ]]; then sbd_ui_pause "$page" '按回车退出…'
+            if [[ "${SBD_EXIT_MENU:-false}" = true ]]; then sbd_ui_pause '' '按回车退出…'
             else sbd_ui_pause "$page"; fi
         else
             rc=$?

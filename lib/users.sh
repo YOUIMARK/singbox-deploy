@@ -149,7 +149,6 @@ sbd_users_change_locked() {
 }
 
 sbd_users_change() {
-    sbd_policy_confirm || return $?
     sbd_write_lock sbd_users_change_locked "$@" || return 1
     sbd_success '用户设置已保存'
 }
@@ -162,7 +161,7 @@ sbd_users_pick_node() {
           select(if $mode=="manage" then $all[.id]==null
                  elif $mode=="grant" then $all[.id]!=null and $mine[.id]==null
                  else $mine[.id]!=null end) | {name,id}]' "$SBD_REGISTRY") || return 1
-    sbd_entry_choose "$values" '选择节点' true
+    sbd_entry_choose "$values" '选择节点'
 }
 
 sbd_users_link() (
@@ -179,10 +178,12 @@ sbd_users_action() {
             if [[ "$choice" = M ]]; then
                 sbd_users_pick_node manage || return $?
                 sbd_info '原链接归本人，默认不限额。新增用户请分发各自专属链接。'
+                sbd_confirm "确认托管 $SBD_REPLY 并启用监控？" || return $?
                 sbd_users_change manage "$SBD_REPLY"
             else
                 sbd_users_pick_node release || return $?
                 sbd_info '此节点的专属链接将失效，原链接恢复不限额。'
+                sbd_confirm "确认解除 $SBD_REPLY 的托管？" || return $?
                 sbd_users_change release "$SBD_REPLY"
             fi ;;
         A)
@@ -193,13 +194,14 @@ sbd_users_action() {
             sbd_read_required '每月限额（GB，0 不限）' || return $?
             sbd_users_change add "$name" "$key" "$SBD_REPLY" ;;
         D)
-            sbd_read_integer '每月重置日（短月取月末）' 1 31 || return $?
+            sbd_read_choice '每月重置日（短月取月末）' 31 || return $?
             day=$SBD_REPLY
             sbd_read_optional '账期时区（如 UTC、Asia/Shanghai，留空沿用当前时区）' || return $?
             sbd_users_change cycle "$day" "${SBD_REPLY:-$(jq -r '.sharing.zone' "$SBD_REGISTRY")}" ;;
         S) sbd_users_change repair ;;
         X)
             sbd_info '关闭将删除用户和账本，撤销全部专属链接，原链接恢复不限额。'
+            sbd_confirm "确认关闭用户管理并清理监控？" || return $?
             sbd_users_change off ;;
         *)
             key=$(jq -er --arg i "$choice" '.sharing.users | keys_unsorted |
@@ -208,20 +210,27 @@ sbd_users_action() {
             name=$(jq -r --arg k "$key" '.sharing.users[$k].name' "$SBD_REGISTRY") || return 1
             sbd_ui_begin "$name" || return 1
             sbd_ui_options '[1] 专属链接' '[2] 调整限额' '[3] 停用或恢复' '[4] 清零用量'
-            [[ "$key" = owner ]] || sbd_ui_options '[5] 授权节点' '[6] 撤销节点' '[7] 删除用户'
-            sbd_ui_options '[0] 返回上一级'
-            sbd_read_integer '请选择' 0 7 || return $?
-            choice=$SBD_REPLY
-            [[ "$key" != owner || "$choice" -le 4 ]] || return 2
-            case "$choice" in
-                0) return 2 ;;
+            if [[ "$key" = owner ]]; then
+                sbd_read_choice '请选择' 4 || return $?
+            else
+                sbd_ui_options '[5] 授权节点' '[6] 撤销节点' '[7] 删除用户'
+                sbd_read_choice '请选择' 7 || return $?
+            fi
+            case "$SBD_REPLY" in
                 1) sbd_users_pick_node owned "$key" || return $?; sbd_users_link "$key" "$SBD_REPLY" ;;
                 2) sbd_read_required '每月限额（GB，0 不限）' || return $?; sbd_users_change limit "$key" "$SBD_REPLY" ;;
                 3) sbd_users_change toggle "$key" ;;
-                4) sbd_users_change reset "$key" ;;
+                4)
+                    sbd_confirm "确认清零 $name 的本期用量？" || return $?
+                    sbd_users_change reset "$key" ;;
                 5) sbd_users_pick_node grant "$key" || return $?; sbd_users_change grant "$key" "$SBD_REPLY" ;;
-                6) sbd_users_pick_node owned "$key" || return $?; sbd_users_change revoke "$key" "$SBD_REPLY" ;;
-                7) sbd_users_change delete "$key" ;;
+                6)
+                    sbd_users_pick_node owned "$key" || return $?
+                    sbd_confirm "确认撤销 $name 对 $SBD_REPLY 的授权？" || return $?
+                    sbd_users_change revoke "$key" "$SBD_REPLY" ;;
+                7)
+                    sbd_confirm "确认删除 $name 及其全部授权？" || return $?
+                    sbd_users_change delete "$key" ;;
             esac ;;
     esac
 }

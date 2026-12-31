@@ -64,7 +64,6 @@ sbd_entry_domain() {
 sbd_entry_deliver() {
     sbd_success "节点与客户端资料已提交: $SBD_EXPORTS"
     sbd_export_node "$SBD_NEW_ENTRY_ID" link inline || { _error '节点已提交，但资料查看失败；未回滚已提交节点'; return 1; }
-    sbd_service_after_change || sbd_info '节点已提交，但服务尚未运行；按上方提示处理后客户端才能连接'
     sbd_ui_pause
 }
 
@@ -589,17 +588,40 @@ sbd_entry_create() {
     sbd_export_rebuild "$stage" "$id"
 }
 
+# 只删除选择时列出的稳定 ID，整批共用一次校验、导出和服务重载。
+sbd_entries_delete() {
+    local stage="$1" id profile reality_mode tag content
+    shift
+    for id in "$@"; do
+        sbd_entry_lookup "$stage" "$id" || return 1
+        profile=$(sbd_entry_text "$stage/entry-node.json" .profile 配置档) || return 1
+        reality_mode=$(jq -r '.reality_mode // "direct"' "$stage/entry-node.json") || return 1
+        case "$profile" in hysteria2|anytls|anyreality|shadowsocks|vmess_ws|vless_ws|vless_reality) ;; *) _error '此协议的节点操作尚未实现'; return 1 ;; esac
+        tag=$(sbd_entry_text "$stage/entry-node.json" .inbound_tag inbound标识) || return 1
+        jq -e --arg tag "$tag" '[.inbounds[]? | select(.tag==$tag)] | length==1' "$stage/config.json" >/dev/null ||
+            { _error "登记 inbound 不存在或重复，拒绝删除: $tag"; return 1; }
+        if [[ "$reality_mode" = tunnel ]]; then sbd_entry_tunnel_remove "$stage" "$id" || return 1; fi
+        if jq -e --arg tag "$tag" '
+            any(.inbounds[]?; .tag!=$tag and .detour?==$tag) or
+            any([(.route.rules? // []),(.dns.rules? // [])] | .. | objects | .inbound? // empty;
+                if type=="array" then index($tag)!=null else .==$tag end)
+        ' "$stage/config.json" >/dev/null; then _error '此 inbound 仍被路由或其他入口引用，不能删除'; return 1; fi
+        content=$(jq --arg tag "$tag" '.inbounds |= map(select(.tag!=$tag))' "$stage/config.json") || return 1
+        sbd_record_write "$stage/config.json" "$content" || return 1
+        content=$(jq --arg id "$id" '.nodes |= map(select(.id!=$id))' "$stage/registry.json") || return 1
+        sbd_record_write "$stage/registry.json" "$content" || return 1
+    done
+    sbd_export_rebuild "$stage" --prune
+}
+
 sbd_entry_change() {
     local stage="$1" id="$2" action="$3" value="$4" content tag new_tag='' source tls sni profile reality_mode='' listen_value
+    if [[ "$action" = delete ]]; then sbd_entries_delete "$stage" "$id"; return $?; fi
     sbd_entry_lookup "$stage" "$id" || return 1
     profile=$(sbd_entry_text "$stage/entry-node.json" .profile 配置档) || return 1
     reality_mode=$(jq -r '.reality_mode // "direct"' "$stage/entry-node.json") || return 1
     case "$profile" in hysteria2|anytls|anyreality|shadowsocks|vmess_ws|vless_ws|vless_reality) ;; *) _error '此协议的节点操作尚未实现'; return 1 ;; esac
     tag=$(sbd_entry_text "$stage/entry-node.json" .inbound_tag inbound标识) || return 1
-    if [[ "$action" = delete ]]; then
-        jq -e --arg tag "$tag" '[.inbounds[]? | select(.tag==$tag)] | length==1' "$stage/config.json" >/dev/null ||
-            { _error "登记 inbound 不存在或重复，拒绝删除: $tag"; return 1; }
-    fi
     case "$action" in
         name) [[ -n "$value" ]] || { _error '名称不能为空'; return 1; }; content=$(jq --arg value "$value" '.name=$value' "$stage/entry-node.json") || return 1 ;;
         password)
@@ -772,20 +794,6 @@ sbd_entry_change() {
             content=$(jq --argjson value "$value" --argjson port "$source" '.ingress={type:"cdn",host:$value.host,origin_port:$value.origin_port} |
                 .client.server=$value.server | .client.server_port=$port | .client.tls.server_name=$value.host |
                 .client.transport.path=$value.path | .client.transport.headers.Host=$value.host' "$stage/entry-node.json") || return 1 ;;
-        delete)
-            if [[ "$reality_mode" = tunnel ]]; then sbd_entry_tunnel_remove "$stage" "$id" || return 1; fi
-            if jq -e --arg tag "$tag" '
-                any(.inbounds[]?; .tag!=$tag and .detour?==$tag) or
-                any([(.route.rules? // []),(.dns.rules? // [])] | .. | objects | .inbound? // empty;
-                    if type=="array" then index($tag)!=null else .==$tag end)
-            ' "$stage/config.json" >/dev/null; then _error '此 inbound 仍被路由或其他入口引用，不能删除'; return 1; fi
-            content=$(jq --arg tag "$tag" '.inbounds |= map(select(.tag!=$tag))' "$stage/config.json") || return 1
-            sbd_record_write "$stage/config.json" "$content" || return 1
-            content=$(jq --arg id "$id" '.nodes |= map(select(.id!=$id))' "$stage/registry.json") || return 1
-            sbd_record_write "$stage/registry.json" "$content" || return 1
-            sbd_export_rebuild "$stage" --prune
-            return $?
-            ;;
         *) _error '未知节点操作'; return 1 ;;
     esac
     sbd_record_write "$stage/entry-node.json" "$content" || return 1
@@ -895,15 +903,13 @@ sbd_entry_password_prompt() {
 }
 
 sbd_entry_choose() {
-    local values="$1" label="$2" back="${3:-false}" count names low=1
+    local values="$1" label="$2" count names
     count=$(jq -er 'length' <<< "$values") || { _error '读取选择列表失败'; return 1; }
     (( count > 0 )) || { _error '暂无可选择资料，请先创建或导入'; return 1; }
     names=$(jq -c 'map((.id // .tag) as $id | (.name // .server_name // $id) as $name |
-        if $name==$id then $name else "\($name) (\($id))" end)' <<< "$values") || return 1
+        if $name==$id then $name else "\($name) (\(.inbound_tag // $id))" end)' <<< "$values") || return 1
     sbd_ui_numbered "$names" || return 1
-    if [[ "$back" = true ]]; then sbd_ui_options '[0] 返回上一级'; low=0; fi
-    sbd_read_integer "$label" "$low" "$count" || return $?
-    [[ "$SBD_REPLY" != 0 ]] || return 2
+    sbd_read_choice "$label" "$count" || return $?
     SBD_REPLY=$(jq -er --argjson index "$((SBD_REPLY-1))" '.[$index].id // .[$index].tag' <<< "$values") || { _error '所选资料缺少标识'; return 1; }
 }
 
@@ -925,7 +931,7 @@ sbd_entry_tls_prompt() {
         return 0
     fi
     sbd_ui_options '[1] 已有共享 ACME provider' '[2] 已登记 PEM 证书' '[3] 新建 P-256 自签证书' '[4] 自定义证书'
-    sbd_read_integer 'TLS 来源' 1 4 || return $?; choice="$SBD_REPLY"
+    sbd_read_choice 'TLS 来源' 4 || return $?; choice="$SBD_REPLY"
     case "$choice" in
         1)
             [[ -f "$SBD_CONFIG" ]] || { _error '请先在 TLS 菜单创建 provider'; return 1; }
@@ -998,7 +1004,7 @@ sbd_entry_ss_prompt() {
     sbd_entry_number_prompt 'Shadowsocks 监听网络' 1 3 1 || return $?
     case "$SBD_REPLY" in 1) network=both ;; 2) network=tcp ;; 3) network=udp ;; esac
     sbd_ui_options '[1] aes-256-gcm' '[2] 2022-blake3-aes-256-gcm' '[3] 2022-blake3-chacha20-poly1305'
-    sbd_read_integer '选择算法' 1 3 || return $?; choice="$SBD_REPLY"
+    sbd_read_choice '选择算法' 3 || return $?; choice="$SBD_REPLY"
     case "$choice" in 1) method=aes-256-gcm ;; 2) method=2022-blake3-aes-256-gcm ;; 3) method=2022-blake3-chacha20-poly1305 ;; esac
     sbd_entry_ss_password_prompt "$method" || return $?; password="$SBD_REPLY"
     SBD_SS_REQUEST=$(jq -n --arg method "$method" --arg network "$network" --rawfile password <(printf '%s' "$password") '{method:$method,network:$network,password:$password}') || return 1
@@ -1068,8 +1074,6 @@ sbd_entry_create_classic_prompt() {
     fi
     request=$(jq --arg profile "$profile" --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" --argjson external "$external" \
         '. + {profile:$profile,name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$external}' <<< "$options") || return 1
-    sbd_read_required '确认创建并按需重启？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
     sbd_entry_submit "$request" || return 1
     sbd_entry_deliver
 }
@@ -1166,9 +1170,9 @@ sbd_entry_hy2_masquerade_show() {
 sbd_entry_hy2_manage_prompt() {
     local node="$1" choice="$2" up down password low high maximum current ports tag
     case "$choice" in
-        1)
+        5)
             sbd_ui_options '[1] 查看当前配置' '[2] 设置端口范围' '[3] 关闭端口跳跃'
-            sbd_read_integer '端口跳跃操作' 1 3 || return $?; choice="$SBD_REPLY"
+            sbd_read_choice '端口跳跃操作' 3 || return $?; choice="$SBD_REPLY"
             if [[ "$choice" = 1 ]]; then
                 sbd_entry_hy2_hops_show "$node" || return $?
                 SBD_HY2_ACTION=''
@@ -1177,6 +1181,7 @@ sbd_entry_hy2_manage_prompt() {
                 return 0
             fi
             if [[ "$choice" = 3 ]]; then
+                sbd_confirm '确认关闭客户端端口跳跃？' || return $?
                 SBD_HY2_ACTION=hy2_hops
                 SBD_HY2_REQUEST='{"server_ports":[]}'
                 return 0
@@ -1196,9 +1201,9 @@ sbd_entry_hy2_manage_prompt() {
             SBD_HY2_ACTION=hy2_hops
             SBD_HY2_REQUEST=$(jq -n --argjson ports "$ports" '{server_ports:$ports}') || return 1
             ;;
-        2)
+        6)
             sbd_ui_options '[1] BBR（双端清除带宽）' '[2] Brutal（填写服务器上/下行，双端同步）'
-            sbd_read_integer '带宽策略' 1 2 || return $?; choice="$SBD_REPLY"
+            sbd_read_choice '带宽策略' 2 || return $?; choice="$SBD_REPLY"
             if [[ "$choice" = 1 ]]; then SBD_HY2_REQUEST='{}'
             else
                 sbd_entry_number_prompt '服务器上行 Mbps（服务器→客户端）' 1 999999999 || return $?; up="$SBD_REPLY"
@@ -1207,9 +1212,9 @@ sbd_entry_hy2_manage_prompt() {
             fi
             SBD_HY2_ACTION=hy2_bandwidth_sync
             ;;
-        3)
+        7)
             sbd_ui_options '[1] 关闭混淆' '[2] Salamander' '[3] Gecko（可设置尺寸）'
-            sbd_read_integer '混淆方式' 1 3 || return $?; choice="$SBD_REPLY"
+            sbd_read_choice '混淆方式' 3 || return $?; choice="$SBD_REPLY"
             if [[ "$choice" = 1 ]]; then SBD_HY2_REQUEST='null'
             else
                 sbd_entry_password_prompt '混淆密码' || return $?; password="$SBD_REPLY"
@@ -1224,9 +1229,9 @@ sbd_entry_hy2_manage_prompt() {
             fi
             SBD_HY2_ACTION=hy2_obfs
             ;;
-        4)
+        9)
             sbd_ui_options '[1] 查看当前配置' '[2] 反向代理页面 (proxy)' '[3] 自定义响应内容 (string)' '[4] 关闭伪装'
-            sbd_read_integer '伪装方式' 1 4 || return $?; choice="$SBD_REPLY"
+            sbd_read_choice '伪装方式' 4 || return $?; choice="$SBD_REPLY"
             if [[ "$choice" = 1 ]]; then
                 sbd_entry_hy2_masquerade_show "$node" || return $?
                 SBD_HY2_ACTION=''
@@ -1252,12 +1257,12 @@ sbd_entry_hy2_manage_prompt() {
             fi
             SBD_HY2_ACTION=hy2_masquerade
             ;;
-        5)
+        10)
             tag=$(jq -r '.inbound_tag' <<< "$node") || return 1
             current=$(jq -r --arg tag "$tag" '[.inbounds[]|select(.tag==$tag)][0].bbr_profile // "standard"' "$SBD_CONFIG") || return 1
             sbd_info "当前 BBR 档位: $current（只在该端使用 BBR 时生效；Brutal 下忽略）"
             sbd_ui_options '[1] standard（默认）' '[2] conservative（更保守）' '[3] aggressive（更激进）'
-            sbd_read_integer 'BBR 调优档' 1 3 || return $?
+            sbd_read_choice 'BBR 调优档' 3 || return $?
             case "$SBD_REPLY" in
                 1) SBD_HY2_REQUEST=standard ;;
                 2) SBD_HY2_REQUEST=conservative ;;
@@ -1266,13 +1271,6 @@ sbd_entry_hy2_manage_prompt() {
             SBD_HY2_ACTION=hy2_bbr_profile
             ;;
     esac
-}
-
-sbd_entry_hy2_actions() {
-    sbd_ui_options '[1] 修改显示名' '[2] 更换认证密码' '[3] 修改客户端连接地址' '[4] 修改本地监听'
-    sbd_ui_options '[5] 客户端端口跳跃' '[6] 上/下行带宽' '[7] Salamander/Gecko 混淆'
-    sbd_ui_options '[8] 切换 TLS 来源' '[9] HTTP/3 伪装 masquerade' '[10] BBR 调优档'
-    sbd_ui_options '[0] 返回节点选择'
 }
 
 # 批量创建只生成本机入站。分享链接仍走首页 [5] 添加出口，不在这里解析。
@@ -1388,16 +1386,16 @@ sbd_entry_create_batch_prompt() {
     local raw listen server prefix source_tls='' source_reality='' method=aes-256-gcm
     local count i profile port name secret request label tag id base
     local -a failed=() created=()
-    local need_tls=false need_reality=false
+    local need_tls=false need_reality=false SBD_NOTIFY_STOPPED=true
     sbd_ui_begin '批量创建节点'
-    sbd_info '只创建本机入站；粘贴分享链接请返回后使用首页 [5] 添加出口'
-    sbd_info '配置档沿用上方编号：1 Hysteria2、2 AnyTLS、3 AnyReality、4 Shadowsocks、6 VLESS+Reality Vision'
+    sbd_info '填写完成后按顺序创建，失败项不影响已成功项'
+    sbd_info '配置档：1 Hysteria2、2 AnyTLS、3 AnyReality、4 Shadowsocks、6 VLESS+Reality Vision'
     sbd_info '5/7 是 WS CDN，会作为失败项跳过；请改用单节点创建填写 CDN 参数'
     sbd_info '可用 1,2,6 或 1-3，也支持中英文逗号、分号、顿号和空格'
     sbd_version >/dev/null || return 1
-    if [[ -f "$SBD_CONFIG" ]]; then sbd_check_config || return 1; fi
     while true; do
-        sbd_read_required '配置档列表' || return $?
+        sbd_read_required '配置档列表（0 返回）' || return $?
+        [[ "$SBD_REPLY" != 0 ]] || return 2
         raw="$SBD_REPLY"
         if [[ "$raw" == *"://"* ]]; then
             _error '这里不解析分享链接；请返回后使用首页 [5] 添加出口'
@@ -1412,10 +1410,11 @@ sbd_entry_create_batch_prompt() {
             anyreality|vless_reality) need_reality=true ;;
         esac
     done
-    sbd_info "共 $count 项；每项单独提交，失败项回滚且不影响已成功项"
+    sbd_info "共 $count 项"
     sbd_entry_listen_prompt || return $?; listen="$SBD_REPLY"
     while true; do
-        sbd_read_required "监听端口列表（需要 $count 个，可用 19001,19002 或 19001-19003）" || return $?
+        sbd_read_required "监听端口列表（需要 $count 个，如 19001,19002 或 19001-19003，0 返回）" || return $?
+        [[ "$SBD_REPLY" != 0 ]] || return 2
         sbd_entry_batch_ports "$SBD_REPLY" "$count" && break
     done
     sbd_entry_server_prompt || return $?; server="$SBD_REPLY"
@@ -1429,10 +1428,6 @@ sbd_entry_create_batch_prompt() {
         sbd_info 'Reality 节点共用这一次伪装域名和握手方式；密钥与 short_id 仍按项生成'
         sbd_entry_tls_prompt anyreality "$server" || return $?; source_reality="$SBD_TLS_REQUEST"
     fi
-    sbd_info "Shadowsocks 批量默认算法: $method；凭据由核心随机生成"
-    sbd_info 'tag 与现有入站冲突时沿用自动后缀，例如 anytls-19001-2'
-    sbd_read_required '确认批量创建并按项提交？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
     for ((i=0; i<count; i++)); do
         profile="${SBD_ENTRY_BATCH_PROFILES[$i]}"
         port="${SBD_ENTRY_BATCH_PORTS[$i]}"
@@ -1471,6 +1466,9 @@ sbd_entry_create_batch_prompt() {
                 sbd_info "$label 已提交: $id${tag:+（$tag）}"
             fi
             created+=("$id")
+            # 后续项沿用第一次成功提交时的服务提示。
+            # shellcheck disable=SC2034
+            SBD_NOTIFY_STOPPED=false
         else
             _error "$label 失败: 创建或校验未通过，该项已回滚，已成功项保留"
             failed+=("$label 创建或校验未通过")
@@ -1483,7 +1481,6 @@ sbd_entry_create_batch_prompt() {
     fi
     if ((${#created[@]})); then
         sbd_success "批量创建完成: 成功 ${#created[@]} 项，失败 ${#failed[@]} 项；未改 route.final"
-        sbd_service_after_change || sbd_info '成功项已提交，但服务尚未运行；按上方提示处理后客户端才能连接'
         sbd_ui_pause
         return 0
     fi
@@ -1494,6 +1491,7 @@ sbd_entry_create_batch_prompt() {
 sbd_entry_create_prompt() {
     local choice profile listen port server password name source options='{}' request network
     sbd_ui_begin '添加节点'
+    sbd_info '填写完成后直接创建'
     sbd_ui_options '[1] Hysteria2' '[2] AnyTLS' '[3] AnyReality' \
         '[4] Shadowsocks' '[5] VMess+WS CDN' '[6] VLESS+Reality Vision' '[7] VLESS+WS CDN' \
         '[8] 批量创建' '[0] 返回上一级'
@@ -1501,7 +1499,6 @@ sbd_entry_create_prompt() {
     if [[ "$choice" = 8 ]]; then sbd_entry_create_batch_prompt; return $?; fi
     [[ "$choice" != 0 ]] || return 2
     sbd_version >/dev/null || return 1
-    if [[ -f "$SBD_CONFIG" ]]; then sbd_check_config || return 1; fi
     case "$choice" in
         1) profile=hysteria2 ;; 2) profile=anytls ;; 3) profile=anyreality ;;
         4) profile=shadowsocks ;; 5) profile=vmess_ws ;; 6) profile=vless_reality ;; 7) profile=vless_ws ;;
@@ -1517,73 +1514,86 @@ sbd_entry_create_prompt() {
     if [[ "$profile" = hysteria2 ]]; then sbd_entry_hy2_prompt || return $?; options="$SBD_HY2_REQUEST"; fi
     request=$(jq -n --arg profile "$profile" --arg name "$name" --arg listen "$listen" --argjson port "$port" --arg server "$server" --rawfile password <(printf '%s' "$password") --argjson source "$source" --slurpfile options <(printf '%s' "$options") \
         '$options[0] + {profile:$profile,name:$name,listen:$listen,listen_port:$port,server:$server,server_port:$port,password:$password,tls_source:$source}') || return 1
-    sbd_read_required '确认创建并按需重启？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
     sbd_entry_submit "$request" || return 1
     sbd_entry_deliver
 }
 
-sbd_entry_actions() {
-    local profile="$1" mode="${2:-all}"
-    sbd_ui_options '[1] 修改显示名' '[2] 更换认证密码/UUID' '[3] 修改客户端连接地址' '[4] 修改本地监听'
-    SBD_ENTRY_ACTIONS=' 0 1 2 3 4 '
-    case "$profile" in
-        hysteria2) sbd_ui_options '[5] 切换 TLS 来源'; SBD_ENTRY_ACTIONS+='5 ' ;;
-        anytls) sbd_ui_options '[6] 切换 TLS 来源'; SBD_ENTRY_ACTIONS+='6 ' ;;
-        anyreality|vless_reality) sbd_ui_options '[6] 重建 Reality 密钥及握手配置'; SBD_ENTRY_ACTIONS+='6 ' ;;
-        shadowsocks|vmess_ws|vless_ws) ;;
-        *) _error '未知托管配置档'; return 1 ;;
-    esac
-    if [[ "$mode" != edit ]]; then
-        sbd_ui_options '[7] 删除节点（不删除证书/provider 资料）'
-        SBD_ENTRY_ACTIONS+='7 '
+sbd_entry_delete_prompt() {
+    local nodes count selected indexes names selected_ids
+    local -a ids
+    sbd_ui_begin '删除节点'
+    nodes=$(jq -ce '.nodes | map({id,name,inbound_tag})' "$SBD_REGISTRY") || return 1
+    count=$(jq length <<< "$nodes") || return 1
+    (( count )) || { sbd_info '暂无可删除的节点'; sbd_ui_pause; return 0; }
+    names=$(jq -c 'map("\(.name) (\(.inbound_tag // .id))")' <<< "$nodes") || return 1
+    sbd_ui_numbered "$names" || return 1
+    sbd_ui_options '[a] 全部删除' '[0] 返回'
+    sbd_info '单个编号立即删除，多选或全部删除需确认。保留证书资料。'
+    while true; do
+        sbd_read_optional '删除编号（如 1、1,3 或 1-3）' || return $?
+        case "$SBD_REPLY" in
+            ''|0) return 2 ;;
+            a|A) selected="$nodes"; break ;;
+        esac
+        if indexes=$(sbd_selection "$SBD_REPLY" "$count" sorted); then
+            selected=$(jq -cn 'input as $nodes | [inputs | $nodes[. - 1]]' <<< "$nodes"$'\n'"$indexes") || return 1
+            break
+        fi
+        _error '编号无效，请重新选择'
+    done
+    selected_ids=$(jq -er '.[].id' <<< "$selected") || return 1
+    mapfile -t ids <<< "$selected_ids"
+    if [[ ! "$SBD_REPLY" =~ ^[0-9]+$ ]]; then
+        jq -r '.[] | "  - \(.name) (\(.inbound_tag // .id))"' <<< "$selected" || return 1
+        sbd_confirm "确认删除以上 ${#ids[@]} 个节点？" || return $?
     fi
-    case "$profile" in
-        shadowsocks) sbd_ui_options '[8] Shadowsocks 算法/网络/密钥'; SBD_ENTRY_ACTIONS+='8 ' ;;
-        vmess_ws|vless_ws) sbd_ui_options '[9] WS CDN 域名/回源/路径'; SBD_ENTRY_ACTIONS+='9 ' ;;
+    sbd_apply sbd_entries_delete "${ids[@]}" || return 1
+    sbd_success "已删除 ${#ids[@]} 个节点"
+    sbd_ui_pause
+}
+
+sbd_entry_actions() {
+    sbd_ui_options '[1] 修改显示名' '[2] 更换认证密码或 UUID' '[3] 修改客户端连接地址' '[4] 修改本地监听'
+    case "$1" in
+        hysteria2)
+            sbd_ui_options '[5] 客户端端口跳跃' '[6] 上/下行带宽' '[7] Salamander/Gecko 混淆'
+            sbd_ui_options '[8] 切换 TLS 来源' '[9] HTTP/3 伪装 masquerade' '[10] BBR 调优档' ;;
+        anytls) sbd_ui_options '[5] 切换 TLS 来源' ;;
+        anyreality|vless_reality) sbd_ui_options '[5] 重建 Reality 密钥及握手配置' ;;
+        shadowsocks) sbd_ui_options '[5] Shadowsocks 算法/网络/密钥' ;;
+        vmess_ws|vless_ws) sbd_ui_options '[5] WS CDN 域名/回源/路径' ;;
     esac
-    sbd_ui_options '[0] 取消'
+    sbd_ui_options '[0] 返回节点选择'
 }
 
 sbd_entry_change_prompt() {
-    local mode="${1:-all}" title values id node name choice action value profile server network tag defaults port maximum
-    case "$mode" in
-        all) title='修改或删除节点' ;;
-        edit) title='修改节点' ;;
-        delete) title='删除节点' ;;
-        *) _error '未知节点菜单操作'; return 1 ;;
-    esac
+    local values node id profile limit rc
     while true; do
-        sbd_ui_begin "$title"
-        values=$(jq -c '.nodes' "$SBD_REGISTRY") || return 1
-        sbd_entry_choose "$values" '选择节点' true || return $?; id="$SBD_REPLY"
-        node=$(jq -c --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") || return 1
-        profile=$(jq -r '.profile' <<< "$node") || return 1
-        if [[ "$mode" = delete ]]; then
-            name=$(jq -r '.name' <<< "$node") || { _error '读取节点名称失败'; return 1; }
-            sbd_info "将删除节点: $name ($id)"
-            choice=7
-        else
-            if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then
-                sbd_ui_begin 'Hysteria2 节点管理'
-                sbd_entry_hy2_actions
-            else
-                sbd_entry_actions "$profile" "$mode" || return 1
-            fi
-            maximum=9
-            [[ "$mode" = edit && "$profile" = hysteria2 ]] && maximum=10
-            while true; do
-                sbd_read_integer '选择操作' 0 "$maximum" || return $?; choice="$SBD_REPLY"
-                if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then break; fi
-                [[ "$SBD_ENTRY_ACTIONS" = *" $choice "* ]] && break
-                _error '此操作不适用于当前配置档，请选择显示的编号'
-            done
-            if [[ "$mode" = edit && "$profile" = hysteria2 && "$choice" = 0 ]]; then continue; fi
-        fi
-    case "$choice" in
-        0) return 2 ;;
-        1) action=name; sbd_read_required '新显示名' || return $?; value="$SBD_REPLY" ;;
-        2)
+        sbd_ui_begin '修改节点'
+        values=$(jq -ce '.nodes | map({id,name,inbound_tag})' "$SBD_REGISTRY") || return 1
+        sbd_entry_choose "$values" '选择节点' || return $?; id="$SBD_REPLY"
+        while true; do
+            node=$(jq -ce --arg id "$id" '.nodes[]|select(.id==$id)' "$SBD_REGISTRY") ||
+                { _error '节点已不存在，请重新选择'; sbd_ui_pause; break; }
+            profile=$(jq -er '.profile' <<< "$node") || return 1
+            sbd_ui_begin "修改节点 — $(jq -r '.name' <<< "$node")"
+            jq -r '"  \(.profile)  \(.inbound_tag)  客户端地址 \(.client.server):\(.client.server_port)"' <<< "$node" || return 1
+            sbd_entry_actions "$profile" || return 1
+            limit=5; [[ "$profile" != hysteria2 ]] || limit=10
+            sbd_read_integer '选择操作' 0 "$limit" || return $?
+            [[ "$SBD_REPLY" != 0 ]] || break
+            rc=0
+            sbd_entry_edit "$node" "$SBD_REPLY" "$id" "$profile" || rc=$?
+            [[ "$rc" = 2 ]] || sbd_ui_pause
+        done
+    done
+}
+
+sbd_entry_edit() {
+    local node="$1" choice="$2" id="$3" profile="$4" action value server network tag defaults port
+    case "$profile:$choice" in
+        *:1) action=name; sbd_read_required '新显示名' || return $?; value="$SBD_REPLY" ;;
+        *:2)
             action=password
             case "$profile" in
                 vmess_ws|vless_ws|vless_reality) sbd_entry_uuid_prompt || return $? ;;
@@ -1591,11 +1601,11 @@ sbd_entry_change_prompt() {
                 *) sbd_entry_password_prompt '新密码' || return $? ;;
             esac
             value="$SBD_REPLY" ;;
-        3)
+        *:3)
             action=external
             sbd_entry_server_prompt "$(jq -r '.client.server' <<< "$node")" || return $?; server="$SBD_REPLY"
             value=$(jq -n --arg server "$server" '{server:$server}') || return 1 ;;
-        4)
+        *:4)
             action=listen
             sbd_entry_listen_prompt || return $?; server="$SBD_REPLY"
             network=tcp; [[ "$profile" != hysteria2 ]] || network=udp
@@ -1603,66 +1613,27 @@ sbd_entry_change_prompt() {
             tag=$(jq -r '.inbound_tag' <<< "$node") || return 1
             sbd_entry_port_prompt "$server" "$network" "$tag" || return $?
             value=$(jq -n --arg listen "$server" --argjson port "$SBD_REPLY" '{listen:$listen,listen_port:$port}') || return 1 ;;
-        5)
-            [[ "$profile" = hysteria2 ]] || { _error '此节点不是 Hysteria2'; return 1; }
-            if [[ "$mode" = edit ]]; then
-                SBD_HY2_VIEW=false
-                sbd_entry_hy2_manage_prompt "$node" 1 || return $?
-                if [[ "$SBD_HY2_VIEW" = true ]]; then
-                    sbd_ui_pause
-                    continue
-                fi
-                action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST"
-            else
-                action=tls; sbd_entry_tls_prompt "$profile" "$(jq -r '.client.server' <<< "$node")" || return $?; value="$SBD_TLS_REQUEST"
-            fi ;;
-        6)
-            if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then
-                sbd_entry_hy2_manage_prompt "$node" 2 || return $?; action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST"
-            else
-                case "$profile" in shadowsocks|*_ws) _error '此配置档不在源站使用 TLS；WS 请修改 CDN 参数'; return 1 ;; esac
-                action=tls; sbd_entry_tls_prompt "$profile" "$(jq -r '.client.server' <<< "$node")" "$(jq -r '.reality_mode // "direct"' <<< "$node")" || return $?; value="$SBD_TLS_REQUEST"
-            fi ;;
-        7)
-            if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then
-                sbd_entry_hy2_manage_prompt "$node" 3 || return $?; action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST"
-            else action=delete; value=''; fi ;;
-        8)
-            if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then
-                action=tls; sbd_entry_tls_prompt "$profile" "$(jq -r '.client.server' <<< "$node")" || return $?; value="$SBD_TLS_REQUEST"
-            else
-                [[ "$profile" = shadowsocks ]] || { _error '此节点不是 Shadowsocks'; return 1; }
-                action=ss; sbd_entry_ss_prompt || return $?; value="$SBD_SS_REQUEST"
-            fi ;;
-        9)
-            if [[ "$mode" = edit && "$profile" = hysteria2 ]]; then
-                SBD_HY2_VIEW=false
-                sbd_entry_hy2_manage_prompt "$node" 4 || return $?
-                if [[ "$SBD_HY2_VIEW" = true ]]; then
-                    sbd_ui_pause
-                    continue
-                fi
-                action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST"
-            else
-                [[ "$profile" = *_ws ]] || { _error '此节点不是 WS CDN 配置档'; return 1; }
-                action=cdn
-                tag=$(jq -r '.inbound_tag' <<< "$node") || return 1
-                port=$(jq -er --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.listen_port' "$SBD_CONFIG") || return 1
-                defaults=$(jq -c '.ingress + {server:.client.server,server_port:.client.server_port,path:.client.transport.path}' <<< "$node") || return 1
-                sbd_entry_cdn_prompt "$port" "$defaults" || return $?; value="$SBD_CDN_REQUEST"
-            fi ;;
-        10)
-            [[ "$profile" = hysteria2 ]] || { _error '此节点不是 Hysteria2'; return 1; }
-            sbd_entry_hy2_manage_prompt "$node" 5 || return $?; action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST" ;;
+        hysteria2:5|hysteria2:6|hysteria2:7|hysteria2:9|hysteria2:10)
+            SBD_HY2_VIEW=false
+            sbd_entry_hy2_manage_prompt "$node" "$choice" || return $?
+            [[ "$SBD_HY2_VIEW" != true ]] || return 0
+            action="$SBD_HY2_ACTION"; value="$SBD_HY2_REQUEST" ;;
+        hysteria2:8|anytls:5|anyreality:5|vless_reality:5)
+            action=tls
+            sbd_entry_tls_prompt "$profile" "$(jq -r '.client.server' <<< "$node")" "$(jq -r '.reality_mode // "direct"' <<< "$node")" || return $?
+            value="$SBD_TLS_REQUEST" ;;
+        shadowsocks:5)
+            action=ss; sbd_entry_ss_prompt || return $?; value="$SBD_SS_REQUEST" ;;
+        *_ws:5)
+            action=cdn
+            tag=$(jq -r '.inbound_tag' <<< "$node") || return 1
+            port=$(jq -er --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.listen_port' "$SBD_CONFIG") || return 1
+            defaults=$(jq -c '.ingress + {server:.client.server,server_port:.client.server_port,path:.client.transport.path}' <<< "$node") || return 1
+            sbd_entry_cdn_prompt "$port" "$defaults" || return $?; value="$SBD_CDN_REQUEST" ;;
+        *) _error '未知节点操作'; return 1 ;;
     esac
-    sbd_read_required '确认此操作并按需重启？输入 y 确认，其他输入取消' || return $?
-    [[ "$SBD_REPLY" = y ]] || return 2
     sbd_apply sbd_entry_change "$id" "$action" "$value" || return 1
-    sbd_success '节点变更与分享资料已提交；未验证外网连通'
-    sbd_service_after_change || sbd_info '变更已提交，但服务尚未运行；按上方提示处理后客户端才能连接'
-        sbd_ui_pause
-        [[ "$mode" = edit && "$profile" = hysteria2 ]] || return 0
-    done
+    sbd_success '节点和分享资料已更新'
 }
 
 sbd_entries_list() {
@@ -1712,12 +1683,9 @@ sbd_entries_list() {
                 sbd_ui_pause "$page"
                 continue ;;
             r|R|re|RE)
-                sbd_read_required '重建将替换旧派生输出，输入 y 确认，其他输入取消' || return 0
-                if [[ "$SBD_REPLY" = y ]]; then
-                    sbd_apply sbd_export_rebuild || return 1
-                    sbd_success "导出已重建: $SBD_EXPORTS；客户端 JSON 不含本地监听设置，未验证客户端连接"
-                    sbd_ui_pause "$page"
-                fi
+                sbd_apply sbd_export_rebuild || return 1
+                sbd_success "导出已重建: $SBD_EXPORTS"
+                sbd_ui_pause "$page"
                 continue ;;
         esac
         id=$(jq -r --argjson index "$((index - 1))" '.[$index].id' <<< "$values") || { _error '读取节点列表失败'; return 1; }

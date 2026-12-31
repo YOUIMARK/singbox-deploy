@@ -317,6 +317,19 @@ sbd_read_optional() {
     sbd_ui_read_line || { sbd_info '输入结束，已取消'; return 2; }
 }
 
+# 确认只读一次。回车、EOF 和非 y/Y 输入均取消，不消费下一条菜单指令。
+sbd_confirm() {
+    local SBD_REPLY
+    sbd_read_optional "$1 [y/N]" || return 2
+    [[ "${SBD_REPLY%$'\r'}" = [yY] ]] || return 2
+}
+
+sbd_read_choice() {
+    sbd_ui_options '[0] 返回'
+    sbd_read_integer "$1" 0 "$2" || return $?
+    [[ "$SBD_REPLY" != 0 ]] || return 2
+}
+
 sbd_read_integer() {
     local label="$1" low="$2" high="$3" value
     while true; do

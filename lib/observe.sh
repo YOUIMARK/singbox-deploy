@@ -79,10 +79,8 @@ sbd_time_prompt() {
         value=$(jq --argjson resolver "$resolver" '.domain_resolver=$resolver' <<< "$value") || return 1
     fi
     sbd_info "时间源: $server:$port；同步间隔: $interval"
-    sbd_info '将启用核心内部时间补偿；不修改系统/宿主机时钟。原有 detour/绑定等高级字段保留，保存不证明时间源可达'
-    sbd_policy_confirm || return $?
     sbd_apply sbd_time_change enable "$value" || return 1
-    sbd_success '原生 NTP 配置已提交；原停止服务仍停止，未验证校时结果'
+    sbd_success '已启用核心 NTP，不修改系统时间，未验证校时结果'
 }
 
 sbd_time_diagnose() {
@@ -118,12 +116,10 @@ sbd_time_menu() {
         case "$choice" in
             0) return 0 ;;
             1) sbd_time_diagnose || return 1 ;;
-            2) sbd_time_prompt; case "$?" in 0|2) ;; *) return 1 ;; esac ;;
+            2) sbd_time_prompt || { [[ $? = 2 ]] && continue; return 1; } ;;
             3)
-                sbd_info '只禁用核心补偿，不修改系统时间；保留已有源与拨号字段'
-                sbd_policy_confirm || return $?
                 sbd_apply sbd_time_change disable || return 1
-                sbd_success '核心 NTP 已禁用；不代表系统时间准确' ;;
+                sbd_success '核心 NTP 已禁用' ;;
             4) sbd_time_logs || return 1 ;;
         esac
         sbd_ui_pause "$page"
@@ -149,7 +145,7 @@ sbd_observe_menu() {
             4) action=log_service; value='' ;;
             5) sbd_time_menu; case "$?" in 0|2) ;; *) return 1 ;; esac; continue ;;
         esac
-        sbd_policy_confirm || return $?
+        if [[ "$action" = log_off ]]; then sbd_confirm '确认关闭核心日志？' || continue; fi
         sbd_apply sbd_observe_change "$action" "$value" || return 1
         sbd_success '日志设置已保存'; sbd_ui_pause "$page"
     done

@@ -18,11 +18,19 @@
 
 ## 2. 一次菜单操作如何运行
 
+交互选择由 `lib/console.sh` 分发。需要确认的操作在菜单层调用 `sbd_confirm`，只读一行，取消时返回 2，不覆盖上一步的 `SBD_REPLY`。菜单收到 2 跳过结果页暂停。写锁内不等待用户输入。
+
+进入 DNS、分流、隧道菜单只读配置。删除路由规则时，确认后才在事务内同步登记，核对所选位置和规则内容，再按稳定 ID 删除。首页 `[16]` 负责完整校验、整理缩进和同步登记。检查脚本更新时比较发布摘要和本地文件，更新时复用检查过的提交号。
+
+节点编辑按稳定 ID 刷新当前节点，可以连续修改多个字段。批量创建按项提交，单项失败不影响已成功项。批量删除从显示列表提取稳定 ID，整批走一次配置事务。遇到引用冲突时全部保留，也不会把选择后新建的节点加入删除范围。
+
+配置写入流程如下。
+
 1. singbox-deploy.sh 读取发布清单并加载模块。
 2. 需要修改部署时，sbd_write_lock 在 SBD_ROOT/run/singbox-deploy.lock 上取得 flock。
 3. sbd_apply_locked 先调用 sbd_recover_locked，处理上一次留下的 work/active。
 4. 当前配置、登记、导出和状态被复制到 work/active/before，日志记录资源存在性和运行态。
-5. 菜单回调只修改 work/active/after，随后由记录检查、Schema 检查和核心 check 验证。
+5. 菜单回调只修改 work/active/after，随后执行记录检查、Schema 检查和核心 check。策略编辑需要先按核心格式同步登记。若最终配置与本次已校验的 checked.json 逐字节相同，就复用校验结果。附加用户等步骤改变配置后，重新校验完整候选。
 6. 通过检查后，文件用同目录临时文件和 mv 原子替换，目录用候选目录替换。
 7. 所有资源和运行态提交成功后，日志变为 accepted，sbd_finish_accepted 归档旧快照。
 
@@ -67,6 +75,8 @@ sbd_history_restore_locked 持有同一把写锁，先校验 previous，只复�
 
 | 命令 | 覆盖范围 |
 | --- | --- |
+| bash tests/contracts/input.sh | 确认默认值、菜单取消、用户操作、脚本更新与只读入口 |
+| bash tests/contracts/entries.sh | 节点向导、批量创建与删除、引用冲突回滚 |
 | bash tests/contracts/properties.sh | 链接解析、策略登记、编号选择、规则集、URL、导出和用户累计属性 |
 | bash tests/contracts/apply.sh | 提交、失败恢复、强杀恢复、材料回收和日志损坏拒绝 |
 | bash tests/alignment/uninstall.sh | 保留或清除数据、停止失败、部分清理失败、锁冲突和独立重试 |
