@@ -139,18 +139,16 @@ sbd_tls_material_add() {
 }
 
 sbd_tls_server() {
-    local stage="$1" kind="$2" id="$3" value cert key name
+    local stage="$1" kind="$2" id="$3"
     case "$kind" in
         provider)
-            value=$(jq -ce --arg id "$id" '[.certificate_providers[]? | select(.tag==$id)] | select(length==1) | .[0]' "$stage/config.json") || { _error 'provider 缺失或重复'; return 1; }
-            jq -n --arg id "$id" '{enabled:true,certificate_provider:$id}' || return 1
+            jq -n --arg id "$id" '{enabled:true,certificate_provider:$id}'
             ;;
         certificate)
-            value=$(jq -ce --arg id "$id" '[.tls.certificates[]? | select(.id==$id)] | select(length==1) | .[0]' "$stage/registry.json") || { _error '证书元数据缺失或重复'; return 1; }
-            if ! cert=$(jq -er '.certificate_path | select(type=="string" and length>0)' <<< "$value") ||
-                ! key=$(jq -er '.key_path | select(type=="string" and length>0)' <<< "$value") ||
-                ! name=$(jq -er '.server_name | select(type=="string" and length>0)' <<< "$value"); then _error '证书元数据不完整'; return 1; fi
-            jq -n --arg cert "$cert" --arg key "$key" '{enabled:true,certificate_path:$cert,key_path:$key}' || return 1
+            jq -e --arg id "$id" '
+                [.tls.certificates[]? | select(.id==$id)] | select(length==1) | .[0] |
+                {enabled:true,certificate_path,key_path}
+            ' "$stage/registry.json" || { _error '证书元数据缺失或重复'; return 1; }
             ;;
         *) _error '未知 TLS 来源'; return 1 ;;
     esac

@@ -326,7 +326,9 @@ sbd_entry_tls() {
                 name=$(jq -er .server_name <<< "$content") || return 1
             sbd_tls_material_add "$stage" import "$name" "$cert" "$key" "$id" || return 1
             ;;
-        provider) ;;
+        provider)
+            source=$(jq -c '{kind,id,server_name}' "$stage/tls-source.json") || return 1
+            ;;
         reality)
             name=$(sbd_entry_text "$stage/tls-source.json" .server_name SNI) || return 1
             sbd_entry_host "$name" || return 1
@@ -350,10 +352,10 @@ sbd_entry_tls() {
     esac
     sbd_record_write "$stage/source-facts.json" "$source" || return 1
     id=$(sbd_entry_text "$stage/source-facts.json" .id TLS标识) || return 1
-    sbd_tls_server "$stage" "$(jq -r '.kind' "$stage/source-facts.json")" "$id" > "$stage/source-server.json" || return 1
     if [[ "$kind" != provider ]]; then
+        sbd_tls_server "$stage" certificate "$id" > "$stage/source-server.json" || return 1
         trust=$(sbd_entry_text "$stage/source-facts.json" .trust 信任方式) || return 1
-        cert=$(jq -er --arg id "$id" '.tls.certificates[]|select(.id==$id)|.certificate_path' "$stage/registry.json") || return 1
+        cert=$(jq -er .certificate_path "$stage/source-server.json") || return 1
         sbd_entry_cert_algorithm "$profile" "$cert" "$stage" || return 1
         sha=''
         if [[ "$trust" != system ]]; then
@@ -364,7 +366,9 @@ sbd_entry_tls() {
     else
         name=$(sbd_entry_text "$stage/source-facts.json" .server_name SNI) || return 1
         sbd_entry_host "$name" || return 1
-        provider=$(jq -ce --arg id "$id" '.certificate_providers[] | select(.tag==$id and .type=="acme")' "$stage/config.json") || return 1
+        provider=$(jq -ce --arg id "$id" '[.certificate_providers[]? | select(.tag==$id)] | select(length==1) | .[0] | select(.type=="acme")' "$stage/config.json") ||
+            { _error '未找到唯一的 ACME provider'; return 1; }
+        sbd_tls_server "$stage" provider "$id" > "$stage/source-server.json" || return 1
         if [[ "$profile" = hysteria2 && "$(jq -r '.key_type // "p256"' <<< "$provider")" = ed25519 ]]; then
             _error '当前 Hysteria2 模板不能搭配 Ed25519 ACME provider，请选择 P-256/RSA 来源'; return 1
         fi
@@ -772,7 +776,10 @@ sbd_entry_change() {
             else
                 [[ "$(jq -r '.kind' <<< "$value")" != reality ]] || { _error '普通 TLS 不能切换为 Reality 配置档'; return 1; }
             fi
-            sbd_entry_tls "$stage" "$value" "$profile" || return 1
+            # 手改协议后登记可能滞后，证书算法限制取决于当前服务端类型。
+            local inbound_type
+            inbound_type=$(jq -er --arg tag "$tag" '.inbounds[] | select(.tag==$tag) | .type' "$stage/config.json") || return 1
+            sbd_entry_tls "$stage" "$value" "$inbound_type" || return 1
             content=$(jq --arg tag "$tag" --slurpfile tls "$stage/source-server.json" '(.inbounds[]|select(.tag==$tag)|.tls) |=
                 (del(.enabled,.certificate,.key,.certificate_path,.key_path,.certificate_provider,.reality,.server_name) + $tls[0])' "$stage/config.json") || return 1
             sbd_record_write "$stage/config.json" "$content" || return 1
@@ -1783,7 +1790,7 @@ sbd_entry_sync_apply() {
             if [[ "$action" != tls ]]; then
                 source=$(jq -ce --slurpfile facts "$stage/sync-facts.json" '
                     def pem: if type=="array" then select(length==1) | .[0] else . end | select(type=="string");
-                    .tls | (.server_name // $facts[0].server_name) as $name |
+                    .tls | (if (.server_name // "")=="" then $facts[0].server_name else .server_name end) as $name |
                     if .certificate_provider then {kind:"provider",id:.certificate_provider,server_name:$name}
                     else {kind:"custom_certificate",server_name:$name,trust:$facts[0].trust,
                           certificate_path:(.certificate_path|pem),key_path:(.key_path|pem)} end

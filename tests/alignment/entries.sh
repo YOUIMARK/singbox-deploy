@@ -203,6 +203,29 @@ rebuild_repeatable() {
     t_assert '重复重建导出稳定' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
     t_assert '重建不产生漂移字段' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|(has("stale") or has("stale_reason") or has("facts_stamp"))|not' "$SBD_REGISTRY"
 }
+rebuild_empty_sni() {
+    t_seed
+    t_entry_add anytls
+    t_entry_save
+    t_patch_config '.inbounds[0].tls.server_name=""'
+    t_run 0 sbd_apply sbd_export_rebuild
+    t_assert '空 SNI 沿用登记名称' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
+}
+tls_after_protocol_change() {
+    t_seed
+    t_entry_add anytls
+    t_run 0 sbd_apply sbd_tls_provider_add shared node.example.com ops@example.com \
+        '{"provider":"cloudflare","api_token":"fixture-token"}'
+    t_patch_config '.inbounds[0].type="hysteria2" | .certificate_providers[0].key_type="ed25519"'
+    t_entry_save
+    t_run 1 sbd_apply sbd_entry_change "$NODE_ID" tls '{"kind":"provider","server_name":"node.example.com","id":"shared"}'
+    t_contains "$CASE_TMP/output" '不能搭配 Ed25519 ACME provider'
+    t_entry_unchanged
+    t_patch_config '.certificate_providers[0].key_type="p256"'
+    t_run 0 sbd_apply sbd_entry_change "$NODE_ID" tls '{"kind":"provider","server_name":"node.example.com","id":"shared","extra":"unused"}'
+    t_assert '同步当前协议且只登记来源字段' jq -e '.nodes[0] | .profile=="hysteria2" and
+        .tls_source=={kind:"provider",server_name:"node.example.com",id:"shared"}' "$SBD_REGISTRY"
+}
 cert_registration() {
     t_seed
     t_entry_add anytls
@@ -363,6 +386,8 @@ state_failure() {
     t_unchanged
     t_assert '失败回收新证书' test -z "$(find "$SBD_CERT_DIR" -mindepth 1 -maxdepth 1 -type d)"
 }
+t_case '重建兼容手工留空的 SNI' rebuild_empty_sni
+t_case '修改证书时按当前协议检查算法' tls_after_protocol_change
 t_case '自签证书创建与重建不重复登记' cert_registration
 t_case '改名/认证/对外地址统一重建且稳定 ID 不变' edit_identity
 t_case '手工改配置后仍可编辑节点' edit_after_manual_change
