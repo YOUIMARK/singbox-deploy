@@ -79,7 +79,7 @@ sbd_tls_provider_add() {
 }
 
 sbd_tls_material_add() {
-    local stage="$1" kind="$2" name="$3" cert="${4:-}" key="${5:-}" directory id identity pin content
+    local stage="$1" kind="$2" name="$3" cert="${4:-}" key="${5:-}" directory id identity pin content preferred="${6:-}"
     identity=$(sbd_tls_identity "$name") || { _error '证书名称须为 DNS 名称或 IP 地址'; return 1; }
     case "$kind" in
         self_signed)
@@ -102,8 +102,13 @@ sbd_tls_material_add() {
         import)
             [[ "$cert" = /* && "$key" = /* ]] || { _error '导入证书和私钥必须使用绝对路径'; return 1; }
             [[ "$cert" != "$key" && -f "$cert" && -f "$key" ]] || { _error '证书和私钥必须是两个可读文件'; return 1; }
-            # 复用同一对路径与 SNI 的既有记录，避免协调/接管反复导入产生重复证书资料。
-            id=$(jq -r --arg cert "$cert" --arg key "$key" --arg name "$name" '[.tls.certificates[]? | select(.kind=="import" and .certificate_path==$cert and .key_path==$key and .server_name==$name)] | if length==1 then .[0].id else empty end' "$stage/registry.json") || return 1
+            # 旧版本重建时可能给自签证书多登记一条 import。优先沿用节点原来的 ID。
+            id=$(jq -r --arg cert "$cert" --arg key "$key" --arg name "$name" --arg preferred "$preferred" '
+                [.tls.certificates[]? | select(.certificate_path==$cert and .key_path==$key and .server_name==$name)] |
+                if length==0 then ""
+                elif length==1 then .[0].id
+                elif any(.[]; .id==$preferred) then .[] | select(.id==$preferred) | .id
+                else error("证书来源不唯一") end' "$stage/registry.json") || return 1
             if [[ -z "$id" ]]; then
                 id=$(openssl rand -hex 4) || { _error '生成证书标识失败'; return 1; }
                 id="cert.$id"
@@ -115,9 +120,22 @@ sbd_tls_material_add() {
     sbd_tls_pair "$cert" "$key" "$name" "$stage" || return 1
     pin=$(sbd_tls_pin "$cert") || return 1
     content=$(jq --arg id "$id" --arg kind "$kind" --arg name "$name" --arg cert "$cert" --arg key "$key" --arg directory "$directory" --arg pin "$pin" '
-        .tls.certificates = (((.tls.certificates // []) | map(select(.id!=$id))) + [{id:$id,kind:$kind,server_name:$name,
-        certificate_path:$cert,key_path:$key,directory:$directory,public_key_sha256:$pin}])' "$stage/registry.json") || { _error '生成证书元数据失败'; return 1; }
-    sbd_record_write "$stage/registry.json" "$content"
+        def same: .server_name==$name and .certificate_path==$cert and .key_path==$key;
+        if any(.tls.certificates[]?; .id==$id) then
+            (.tls.certificates[] | select(.id==$id) | .public_key_sha256)=$pin |
+            if ([.tls.certificates[] | select(same and .kind=="self_signed")] | length)==1 then
+                [.nodes[] | .certificate_id, .tls_source.id] as $used |
+                .tls.certificates |= map(select((same and .kind=="import" and .directory=="" and .id!=$id
+                    and (.id as $old | $used | index($old)==null)) | not))
+            else . end
+        else
+            .tls.certificates += [{id:$id,kind:$kind,server_name:$name,certificate_path:$cert,key_path:$key,
+                directory:$directory,public_key_sha256:$pin}]
+        end' "$stage/registry.json") || { _error '生成证书元数据失败'; return 1; }
+    sbd_record_write "$stage/registry.json" "$content" || return 1
+    # 由节点创建和重建流程接收，避免按证书数组位置猜测 ID。
+    # shellcheck disable=SC2034
+    SBD_CERT_ID="$id"
 }
 
 sbd_tls_server() {
@@ -132,7 +150,6 @@ sbd_tls_server() {
             if ! cert=$(jq -er '.certificate_path | select(type=="string" and length>0)' <<< "$value") ||
                 ! key=$(jq -er '.key_path | select(type=="string" and length>0)' <<< "$value") ||
                 ! name=$(jq -er '.server_name | select(type=="string" and length>0)' <<< "$value"); then _error '证书元数据不完整'; return 1; fi
-            sbd_tls_pair "$cert" "$key" "$name" "$stage" || return 1
             jq -n --arg cert "$cert" --arg key "$key" '{enabled:true,certificate_path:$cert,key_path:$key}' || return 1
             ;;
         *) _error '未知 TLS 来源'; return 1 ;;
@@ -150,12 +167,11 @@ sbd_tls_client() {
     fi
     case "$trust" in
         cert_pin)
-            sbd_core_supports certificate_sha256 || { _error '当前核心不支持整证书 SHA-256'; return 1; }
-            pin=$(set -o pipefail; openssl x509 -in "$cert" -outform DER |
-                openssl dgst -sha256 -binary | openssl base64 -A) || return 1
+            sbd_core_supports certificate_sha256 "$stage/schema.json" || { _error '当前核心不支持整证书 SHA-256'; return 1; }
+            pin=$(python3 -I -c 'import base64,sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "$4") || return 1
             jq -n --arg name "$name" --arg pin "$pin" '{enabled:true,server_name:$name,certificate_sha256:[$pin]}' ;;
         pin)
-            pin=$(sbd_tls_pin "$cert") || return 1
+            pin=$(jq -er '.public_key_sha256 | select(length>0)' <<< "$value") || return 1
             jq -n --arg name "$name" --arg pin "$pin" '{enabled:true,server_name:$name,certificate_public_key_sha256:[$pin]}' ;;
         certificate)
             openssl x509 -in "$cert" -noout >/dev/null 2>&1 || { _error '客户端信任证书无效'; return 1; }

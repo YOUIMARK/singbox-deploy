@@ -14,6 +14,16 @@ commit_valid() {
     t_assert '当前事务收尾' test ! -e "$SBD_WORK/active"
     t_assert '保留最近恢复版本' test -f "$SBD_WORK/previous/journal.json"
 }
+unchanged_files() {
+    local before
+    t_seed
+    t_run 0 sbd_apply true
+    before=$(stat -c %i "$SBD_SCHEMA" "$SBD_CONFIG" "$SBD_REGISTRY" "$SBD_EXPORTS") || exit 1
+    chmod 644 "$SBD_CONFIG" || exit 1
+    t_run 0 sbd_apply true
+    t_assert '未变文件和导出目录保持原位' test "$before" = "$(stat -c %i "$SBD_SCHEMA" "$SBD_CONFIG" "$SBD_REGISTRY" "$SBD_EXPORTS")"
+    t_assert '配置权限仍校正' test "$(stat -c %a "$SBD_CONFIG")" = 600
+}
 policy_validation() {
     t_seed
     sbd_validate_schema() {
@@ -150,6 +160,11 @@ kill_recovery() {
     }
     # 依次截断所有发布前缀，包括 state 已替换、accepted 尚未写入的窗口。
     for target in "$SBD_SCHEMA" "$SBD_CONFIG" "$SBD_REGISTRY" "$SBD_EXPORTS" "$SBD_STATE"; do
+        # 为每个故障点构造确实发生变化的资源。
+        if [[ "$target" = "$SBD_SCHEMA" ]]; then
+            printf '\n' >> "$SBD_SCHEMA"
+            cp "$SBD_SCHEMA" "$CASE_TMP/old-schema" || exit 1
+        fi
         t_run 137 sbd_apply t_edit_debug
         t_assert "中断后仍有 pending 日志 $target" jq -e '.phase=="pending"' "$SBD_WORK/active/journal.json"
         (unset -f mv; t_run 0 sbd_recover; t_run 0 sbd_recover) || exit 1
@@ -250,6 +265,7 @@ lock_collision() {
     t_contains "$CASE_TMP/output" '另一个操作'
     t_unchanged
 }
+t_case '未变内容免替换' unchanged_files
 t_case '完整提交与修订号' commit_valid
 t_case '手工编辑单配置作为事务输入' manual_edit_source
 t_case '单配置仅重新排版仍可检查' format_only_manual

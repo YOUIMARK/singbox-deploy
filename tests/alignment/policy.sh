@@ -123,17 +123,17 @@ server_references() {
     t_policy_udp
     t_run 0 sbd_apply sbd_resolver_default final upstream
     t_entry_save
-    t_run 1 sbd_apply sbd_resolver_server delete upstream
+    t_run 1 sbd_apply t_resolver_server delete upstream
     t_entry_unchanged
     t_run 0 sbd_apply sbd_resolver_default final system
     t_run 0 sbd_apply sbd_policy_rule route_rules add '' '{"domain":"example.com","action":"resolve","server":"upstream"}'
     t_entry_save
-    t_run 1 sbd_apply sbd_resolver_server delete upstream
+    t_run 1 sbd_apply t_resolver_server delete upstream
     t_entry_unchanged
     t_run 0 sbd_apply sbd_policy_rule route_rules delete "$(t_policy_id route_rules)"
-    t_run 0 sbd_apply sbd_resolver_server add doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"upstream"}'
+    t_run 0 sbd_apply t_resolver_server add doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"upstream"}'
     t_entry_save
-    t_run 1 sbd_apply sbd_resolver_server delete upstream
+    t_run 1 sbd_apply t_resolver_server delete upstream
     t_entry_unchanged
 }
 native_actions() {

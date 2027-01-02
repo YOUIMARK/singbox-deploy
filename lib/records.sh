@@ -40,22 +40,26 @@ sbd_record_read() {
 }
 
 sbd_records_check() {
-    if ! sbd_object "$1/state.json" || ! jq -e '.format == 1 and (.revision | type == "number") and .revision >= 0 and .revision == (.revision | floor)' "$1/state.json" >/dev/null 2>&1; then
-        _error 'state 格式或修订号无效'; return 1
-    fi
-    if ! sbd_object "$1/registry.json" || ! jq -e '.format == 1 and (.nodes | type == "array")' "$1/registry.json" >/dev/null 2>&1; then
-        _error 'registry 格式无效'; return 1
-    fi
-    jq -e 'if has("tls") then
-        (.tls|type=="object") and ((.tls.providers // [])|type=="array" and all(.[];type=="string" and length>0) and length==(unique|length)) and
-        ((.tls.certificates // [])|type=="array" and all(.[];
-            (.id|type=="string" and length>0) and (.kind=="import" or .kind=="self_signed") and
-            (.server_name|type=="string" and length>0) and (.certificate_path|type=="string" and startswith("/")) and
-            (.key_path|type=="string" and startswith("/")) and (.directory|type=="string")) and
-            ([.[].id]|length==(unique|length))) else true end' "$1/registry.json" >/dev/null 2>&1 || { _error 'TLS 元数据无效'; return 1; }
-    jq -e 'if has("policy") then
-        .policy|type=="object" and all(to_entries[]; .key as $key | .value|type=="array" and all(.[];
-            (.id|type=="string" and length>0) and (.expected|type=="object") and
-            (if $key=="route_rules" or $key=="dns_rules" then (.index|type=="number" and floor==. and .>=0) else true end)))
-        else true end' "$1/registry.json" >/dev/null 2>&1 || { _error '策略登记元数据无效'; return 1; }
+    jq -es 'length==1 and (.[0] | type=="object" and .format==1 and
+        (.revision | type=="number" and .>=0 and .==floor))' "$1/state.json" >/dev/null 2>&1 ||
+        { _error 'state 格式或修订号无效'; return 1; }
+    jq -es '
+        def tls_ok: if has("tls") then
+            (.tls|type=="object") and ((.tls.providers // [])|type=="array" and all(.[];type=="string" and length>0) and length==(unique|length)) and
+            ((.tls.certificates // [])|type=="array" and all(.[];
+                (.id|type=="string" and length>0) and (.kind=="import" or .kind=="self_signed") and
+                (.server_name|type=="string" and length>0) and (.certificate_path|type=="string" and startswith("/")) and
+                (.key_path|type=="string" and startswith("/")) and (.directory|type=="string")) and
+                ([.[].id]|length==(unique|length)))
+        else true end;
+        def policy_ok: if has("policy") then
+            .policy|type=="object" and all(to_entries[]; .key as $key | .value|type=="array" and all(.[];
+                (.id|type=="string" and length>0) and (.expected|type=="object") and
+                (if $key=="route_rules" or $key=="dns_rules" then (.index|type=="number" and floor==. and .>=0) else true end)))
+        else true end;
+        if length!=1 or (.[0]|type)!="object" or .[0].format!=1 or (.[0].nodes|type)!="array"
+        then error("registry 格式无效")
+        elif (.[0]|tls_ok|not) then error("TLS 元数据无效")
+        elif (.[0]|policy_ok|not) then error("策略登记元数据无效")
+        else true end' "$1/registry.json" >/dev/null || { _error '登记校验失败'; return 1; }
 }

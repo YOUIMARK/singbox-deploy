@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
 
-sbd_resolver_server() {
-    local stage="$1" action="$2" tag="$3" value="${4:-}" request
-    sbd_tls_tag "$tag" || return 1
-    [[ -n "$value" ]] || value='{}'
-    request=$(jq -n --arg action "$action" --arg tag "$tag" --argjson value "$value" '{area:"dns_servers",action:$action,id:$tag,value:$value}') || { _error 'DNS 上游请求无效'; return 1; }
-    sbd_policy_edit "$stage" "$request"
-}
-
 sbd_resolver_default() {
     local stage="$1" field="$2" value="$3" content
-    sbd_policy_begin "$stage" || return 1
     case "$field" in
         final) content=$(jq --arg value "$value" '.dns.final=$value' "$stage/config.json") ;;
         resolver) content=$(jq --arg value "$value" '.route.default_domain_resolver=$value' "$stage/config.json") ;;
@@ -33,17 +24,11 @@ sbd_resolver_switch_custom() {
 }
 
 sbd_resolver_change() {
-    local stage="$1" operation="$2" value="$3" content
+    local stage="$1" operation="$2" value="$3"
     if [[ "$operation" = route-only ]]; then
-        sbd_core_supports route_only || { _error '当前核心不支持 route_only'; return 1; }
+        sbd_core_supports route_only "$stage/schema.json" || { _error '当前核心不支持 route_only'; return 1; }
     fi
-    sbd_policy_begin "$stage" || return 1
-    content=$(python3 -I "$SBD_APP/support/dns_settings.py" "$operation" "$stage" "$value") || return 1
-    sbd_record_write "$stage/dns-bundle.json" "$content" || return 1
-    content=$(jq -c .config "$stage/dns-bundle.json") || return 1
-    sbd_record_write "$stage/config.json" "$content" || return 1
-    content=$(jq -c .registry "$stage/dns-bundle.json") || return 1
-    sbd_record_write "$stage/registry.json" "$content" || return 1
+    python3 -I "$SBD_APP/support/dns_settings.py" "$operation" "$stage" "$value" || return 1
     sbd_policy_finish "$stage"
 }
 

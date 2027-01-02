@@ -129,7 +129,7 @@ PY
 }
 fixed_tag_collision() {
     t_policy_seed
-    t_run 0 sbd_apply sbd_resolver_server add alidns '{"type":"udp","tag":"alidns","server":"192.0.2.53","server_port":53}'
+    t_run 0 sbd_apply t_resolver_server add alidns '{"type":"udp","tag":"alidns","server":"192.0.2.53","server_port":53}'
     t_run 0 sbd_apply sbd_resolver_switch https://223.5.5.5/dns-query
     t_assert '固定 tag 冲突时预设直接替换' jq -e '.dns.servers|length==1 and (.[0]|.tag=="alidns" and .type=="https" and .server=="223.5.5.5")' "$SBD_CONFIG"
     t_assert '托管登记同步为预设' jq -e '(.policy.dns_servers|map(.id))==["alidns"] and (.policy.dns_servers[0].expected.type=="https")' "$SBD_REGISTRY"
@@ -151,11 +151,11 @@ no_implicit_race() {
 }
 preset_cleanup() {
     t_policy_seed
-    t_run 0 sbd_apply sbd_resolver_server add manual '{"type":"udp","tag":"manual","server":"192.0.2.53","server_port":53}'
+    t_run 0 sbd_apply t_resolver_server add manual '{"type":"udp","tag":"manual","server":"192.0.2.53","server_port":53}'
     t_run 0 sbd_apply sbd_resolver_switch https://223.5.5.5/dns-query
     t_assert '手动新增但未引用的 DNS 同样按 tag 清理' jq -e '.dns.servers|map(.tag)==["alidns"]' "$SBD_CONFIG"
     t_assert '手动 DNS 的托管登记同步清理' jq -e 'all(.policy.dns_servers[]; .id!="manual")' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_resolver_server add quad9 '{"type":"udp","tag":"quad9","server":"192.0.2.54","server_port":53}'
+    t_run 0 sbd_apply t_resolver_server add quad9 '{"type":"udp","tag":"quad9","server":"192.0.2.54","server_port":53}'
     t_run 0 sbd_apply sbd_policy_rule dns_rules add '' '{"domain":"keep.example","action":"route","server":"quad9"}'
     t_run 0 sbd_apply sbd_resolver_switch https://1.1.1.1/dns-query
     t_assert '被规则引用的上游也清空，只保留所选' jq -e '(.dns.servers|map(.tag)==["cloudflare"]) and ((.dns.rules // [])|length==0)' "$SBD_CONFIG"

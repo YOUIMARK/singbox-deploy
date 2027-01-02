@@ -9,19 +9,19 @@ typed_contract() {
     for type in local udp tcp tls https quic; do
         tag="test-$type"
         value=$(jq -n --arg type "$type" --arg tag "$tag" '{type:$type,tag:$tag} + (if $type!="local" then {server:"192.0.2.53",server_port:853} else {} end) + (if $type=="tls" or $type=="https" or $type=="quic" then {tls:{enabled:true,server_name:"dns.example.com"}} else {} end) + (if $type=="https" then {path:"/dns-query"} else {} end)') || exit 1
-        t_run 0 sbd_apply sbd_resolver_server add "$tag" "$value"
+        t_run 0 sbd_apply t_resolver_server add "$tag" "$value"
     done
     t_assert '六种 typed 上游均存在且不写 address 旧字段' jq -e '.dns.servers|length==7 and all(.[];has("address")|not)' "$SBD_CONFIG"
 }
 bootstrap_contract() {
     t_policy_seed
-    t_run 0 sbd_apply sbd_resolver_server add doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"system","tls":{"enabled":true,"server_name":"dns.example.com"}}'
+    t_run 0 sbd_apply t_resolver_server add doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"system","tls":{"enabled":true,"server_name":"dns.example.com"}}'
     t_run 0 sbd_apply sbd_resolver_default final doh
     t_run 0 sbd_apply sbd_resolver_default resolver doh
     t_run 0 sbd_apply sbd_resolver_default strategy ipv4_only
     t_assert 'DNS final、拨号解析器与全局策略是原生独立项' jq -e '.dns.final=="doh" and .route.default_domain_resolver=="doh" and .dns.strategy=="ipv4_only" and .dns.servers[1].domain_resolver=="system"' "$SBD_CONFIG"
     t_entry_save
-    t_run 1 sbd_apply sbd_resolver_server replace doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"doh"}'
+    t_run 1 sbd_apply t_resolver_server replace doh '{"type":"https","tag":"doh","server":"dns.example.com","domain_resolver":"doh"}'
     t_contains "$CASE_TMP/output" 'circular server dependency: doh -> doh'
     t_contains "$CASE_TMP/output" '核心语义检查失败'
     t_entry_unchanged

@@ -19,6 +19,18 @@ fresh_install() {
     t_run 0 "$SBD_COMMAND" --version
     t_contains "$CASE_TMP/output" "$version"
 }
+damaged_copy() {
+    t_fresh empty
+    cp() {
+        command cp "$@" || return 1
+        if [[ "${!#}" = */after/app/VERSION ]]; then
+            printf 'damaged\n' > "${!#}"
+        fi
+    }
+    t_run 1 sbd_install_publish "$ROOT" "$SBD_ROOT" "$SBD_COMMAND" "$SBD_LOCK"
+    t_contains "$CASE_TMP/output" '安装副本'
+    t_assert '损坏副本未发布' test ! -e "$SBD_APP/VERSION"
+}
 preserve_config() {
     t_fresh
     printf '{用户原有内容' > "$SBD_CONFIG" || exit 1
@@ -155,6 +167,7 @@ root_guard() {
         t_contains "$CASE_TMP/output" 'root'
     fi
 }
+t_case '复制损坏中止安装' damaged_copy
 t_case '首次发布清单、命令、记录成组提交' fresh_install
 t_case '更新管理器不碰配置和服务' preserve_config
 t_case '已有其他 sd 不覆盖' command_collision

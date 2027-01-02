@@ -120,7 +120,6 @@ sbd_install_download() {
         mkdir -p -- "$(dirname -- "$stage/$rel")" || { _error '创建下载目录失败'; return 1; }
         sbd_install_fetch "$base/$rel" "$stage/$rel" || return 1
     done
-    sbd_install_validate "$stage"
 }
 
 sbd_install_command() {
@@ -134,8 +133,14 @@ sbd_install_command() {
 }
 
 # 安装事务：暂存并复核发布文件 → 快照 → 替换 app/state/命令；失败按 journal 回滚。
+# 已逐项核验过的摘要清单覆盖 manifest、VERSION 和全部脚本。副本只需核对字节。
+sbd_install_verify_copy() (
+    cd -- "$1" && [[ "$(sha256sum < SHA256SUMS)" = "$2" ]] &&
+        sha256sum -c SHA256SUMS >/dev/null || { _error '安装副本与已校验的发布文件不一致'; return 1; }
+)
+
 sbd_install_publish_locked() {
-    local source="$1" dir="$SBD_WORK/active" stage="$SBD_WORK/active/after" rel state version content
+    local source="$1" digest="$2" dir="$SBD_WORK/active" stage="$SBD_WORK/active/after" rel state version content
     sbd_directories || return 1
     sbd_recover_locked || return 1
     if [[ -e "$SBD_COMMAND" || -L "$SBD_COMMAND" ]]; then
@@ -149,7 +154,7 @@ sbd_install_publish_locked() {
         fi
     done
     chmod 700 -- "$stage/app/singbox-deploy.sh" "$stage/app/install.sh" || { _error '设置入口执行权限失败'; sbd_work_remove "$dir"; return 1; }
-    sbd_install_validate "$stage/app" || { sbd_work_remove "$dir"; return 1; }
+    sbd_install_verify_copy "$stage/app" "$digest" || { sbd_work_remove "$dir"; return 1; }
     version=$(cat "$stage/app/VERSION") || { _error '读取管理器版本失败'; sbd_work_remove "$dir"; return 1; }
     if [[ -e "$SBD_STATE" ]]; then
         state=$(sbd_record_read "$SBD_STATE") || { sbd_work_remove "$dir"; return 1; }
@@ -166,7 +171,7 @@ sbd_install_publish_locked() {
     sbd_records_check "$stage" || { sbd_work_remove "$dir"; return 1; }
     sbd_snapshot "$dir" unchanged install || { _error '安装快照失败，未发布新版本'; return 1; }
     if ! sbd_directory_replace "$stage/app" app ||
-        ! sbd_install_validate "$SBD_APP" ||
+        ! sbd_install_verify_copy "$SBD_APP" "$digest" ||
         ! sbd_atomic_file "$stage/registry.json" "$SBD_REGISTRY" ||
         ! sbd_atomic_file "$stage/state.json" "$SBD_STATE" ||
         ! sbd_install_command; then
@@ -180,10 +185,24 @@ sbd_install_publish_locked() {
 }
 
 sbd_install_publish() {
-    local source="$1" root="$2" command_path="$3" lock="$4"
+    local source="$1" root command_path lock rel digest
     sbd_install_validate "$source" || return 1
+    digest=$(sha256sum < "$source/SHA256SUMS") || return 1
+    if (($# == 1)); then
+        for rel in "${SBD_INSTALL_FILES[@]}"; do
+            [[ "$rel" = lib/*.sh ]] || continue
+            . "$source/$rel" || { _error "加载安装模块失败: $rel"; return 1; }
+        done
+        sbd_os >/dev/null && sbd_arch >/dev/null || return 1
+        if ! sbd_dependencies; then sbd_packages || return 1; fi
+        root=$(sbd_install_target root) && command_path=$(sbd_install_target command) &&
+            lock=$(sbd_install_target lock) || { _error '无法解析安装路径'; return 1; }
+        mkdir -p -- "$root" || { _error '无法创建部署根'; return 1; }
+    else
+        root="$2" command_path="$3" lock="$4"
+    fi
     sbd_paths "$root" "$lock" "$command_path" || return 1
-    sbd_write_lock sbd_install_publish_locked "$source"
+    sbd_write_lock sbd_install_publish_locked "$source" "$digest"
 }
 
 sbd_install_cleanup() {
@@ -225,7 +244,7 @@ sbd_install_main() (
     trap 'sbd_install_cleanup "$SBD_INSTALL_STAGE" || exit 1' EXIT
     if [[ "$local_mode" = 1 ]]; then
         source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || { _error '无法定位本地源码'; return 1; }
-        sbd_install_validate "$source_dir" || return 1
+        sbd_install_manifest "$source_dir" || return 1
         for rel in "${SBD_INSTALL_FILES[@]}"; do
             if ! mkdir -p -- "$(dirname -- "$SBD_INSTALL_STAGE/$rel")" || ! cp -- "$source_dir/$rel" "$SBD_INSTALL_STAGE/$rel"; then
                 _error "本地源暂存失败: $rel"; return 1
@@ -234,23 +253,12 @@ sbd_install_main() (
     else
         sbd_install_download "$SBD_INSTALL_STAGE" || return 1
     fi
-    for rel in "${SBD_INSTALL_FILES[@]}"; do
-        if [[ "$rel" = lib/*.sh ]]; then
-            . "$SBD_INSTALL_STAGE/$rel" || { _error "加载安装模块失败: $rel"; return 1; }
-        fi
-    done
-    sbd_os >/dev/null && sbd_arch >/dev/null || return 1
-    if ! sbd_dependencies; then sbd_packages || return 1; fi
-    if ! target_root=$(sbd_install_target root) || ! target_command=$(sbd_install_target command) || ! target_lock=$(sbd_install_target lock); then
-        _error '无法解析安装路径'; return 1
-    fi
-    mkdir -p -- "$target_root" || { _error '无法创建部署根'; return 1; }
-    sbd_install_publish "$SBD_INSTALL_STAGE" "$target_root" "$target_command" "$target_lock" || return 1
+    sbd_install_publish "$SBD_INSTALL_STAGE" || return 1
     sbd_install_cleanup "$SBD_INSTALL_STAGE" || return 1
     trap - EXIT
     sbd_success '管理器已安装；本次未安装或启动核心服务，请在核心管理菜单中安装核心'
     [[ "$no_menu" = 0 ]] || return 0
-    exec "$target_command"
+    exec "$SBD_COMMAND"
 )
 
 if [[ "${BASH_SOURCE[0]}" = "$0" ]]; then sbd_install_main "$@"; fi

@@ -19,7 +19,7 @@ references_contract() {
     t_peer_add wireguard
     t_run 0 sbd_apply sbd_time_change enable '{"server":"time.example.com","server_port":123,"interval":"30m","domain_resolver":"upstream","detour":"wg-fixture"}'
     t_entry_save
-    t_run 1 sbd_apply sbd_resolver_server delete upstream
+    t_run 1 sbd_apply t_resolver_server delete upstream
     t_entry_unchanged
     t_run 1 sbd_apply sbd_peer_change endpoints delete wg-fixture
     t_entry_unchanged

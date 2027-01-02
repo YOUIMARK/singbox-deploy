@@ -136,5 +136,6 @@ t_patch_config() {
 t_edit_debug() {
     jq '.log.level="debug"' "$1/config.json" > "$1/edit.json" || return 1
     mv -- "$1/edit.json" "$1/config.json" || return 1
+    mkdir -m 700 "$1/exports" || return 1
     printf '新链接\n' > "$1/exports/node.txt" || return 1
 }

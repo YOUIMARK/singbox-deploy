@@ -29,7 +29,7 @@ sbd_version() { sbd_binary_version "$SBD_BINARY"; }
 sbd_core_supports() (
     [[ -x "${SBD_BINARY:-}" ]] || return 1
     set -o pipefail
-    "$SBD_BINARY" schema | jq -se --arg feature "$1" '
+    if [[ -n "${2:-}" ]]; then cat -- "$2"; else "$SBD_BINARY" schema; fi | jq -se --arg feature "$1" '
         length == 1 and (.[0]."$defs" | if $feature=="certificate_sha256" then
             any(.OutboundTLSOptions.properties.certificate_sha256.anyOf[]?;
                 .type=="array" and any(.items.anyOf[]?; .type=="string"))
@@ -88,26 +88,33 @@ sbd_config_url_contract() {
         { _error '远端规则集和 ACME-DNS 服务地址必须使用 HTTPS'; return 1; }
 }
 
-# 流水线：核心生成 Schema → Draft 2020-12 校验 → format → check；全部通过后才替换暂存配置。
-sbd_prepare_config() {
-    local stage="$1" version
-    local -a options=()
-    sbd_config_url_contract "$stage/config.json" || return 1
-    version=$(sbd_version) || return 1
+# 同一配置事务中的服务端、客户端和功能探测共用这一份核心输出。
+sbd_prepare_schema() {
+    local stage="$1"
+    sbd_version > "$stage/core-version" || return 1
     "$SBD_BINARY" schema -o "$stage/schema.json" || { _error '核心生成 Schema 失败'; return 1; }
     [[ -s "$stage/schema.json" ]] || { _error '核心生成了空 Schema'; return 1; }
+}
+
+sbd_prepare_config() {
+    sbd_prepare_schema "$1" && sbd_format_config "$1" "$1/schema.json" "${2:-}"
+}
+
+sbd_format_config() {
+    local stage="$1" schema="$2"
+    local -a options=()
+    sbd_config_url_contract "$stage/config.json" || return 1
     jq '. + {"$schema":"./schema.json"}' "$stage/config.json" > "$stage/input.json" || { _error '候选配置构造失败'; return 1; }
     # 旧版会把单元素列表写成字符串。仅在切换核心时迁移暂存输入，普通编辑仍严格校验。
-    if [[ ${2:-} = engine && "$version" = 1.15.* ]]; then
+    if [[ ${3:-} = engine && "$(<"$stage/core-version")" = 1.15.* ]]; then
         options+=(--migrate-1.14-arrays)
     fi
-    sbd_validate_schema "$stage/schema.json" "$stage/input.json" "${options[@]}" || return 1
+    sbd_validate_schema "$schema" "$stage/input.json" "${options[@]}" || return 1
     "$SBD_BINARY" format -c "$stage/input.json" -D "$SBD_ROOT" > "$stage/formatted.json" || { _error '核心格式化失败'; return 1; }
     [[ -s "$stage/formatted.json" ]] || { _error '核心格式化输出为空'; return 1; }
     "$SBD_BINARY" check -c "$stage/formatted.json" -D "$SBD_ROOT" || { _error '核心语义检查失败'; return 1; }
     mv -f -- "$stage/formatted.json" "$stage/config.json" || { _error '暂存格式化配置失败'; return 1; }
     rm -f -- "$stage/input.json" || { _error '配置格式化临时文件清理失败'; return 1; }
-    printf '%s\n' "$version" > "$stage/core-version" || { _error '暂存核心版本失败'; return 1; }
 }
 
 sbd_check_config() {
@@ -133,16 +140,16 @@ sbd_check_config_tidy_locked() {
     elif ! cp -- "$SBD_REGISTRY" "$stage/registry.json"; then
         _error '策略登记暂存失败'
         rc=1
-    elif ! sbd_prepare_config "$stage"; then
+    elif ! "$SBD_BINARY" schema -o "$stage/schema.json" || ! sbd_format_config "$stage" "$stage/schema.json"; then
         _error '配置整理校验失败'
         rc=1
-    elif ! python3 -I "$SBD_APP/support/policy_records.py" refs "$stage"; then
+    elif ! sbd_policy "$stage" refs; then
         _error '当前配置的策略引用无效，未同步管理登记'
         rc=1
     # 整理只更新策略登记。剥离限额规则前保留已校验的核心输出，无须再次生成和校验配置。
     elif [[ -d "$SBD_STATE_DIR/users" ]] && ! cp -- "$stage/config.json" "$stage/full.json"; then
         rc=1
-    elif ! sbd_users_stage strip "$stage" || ! sbd_policy_reconcile "$stage"; then
+    elif ! sbd_users_stage strip "$stage" || ! sbd_policy "$stage" reconcile; then
         rc=1
     elif [[ -f "$stage/full.json" ]] && ! mv -- "$stage/full.json" "$stage/config.json"; then
         rc=1

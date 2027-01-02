@@ -30,7 +30,7 @@ batch_rollback() {
     t_assert '本地和远端规则集共用提交顺序' jq -e '
         [.policy.rule_sets[].id]==["local-set","remote-set"] and
         (.policy.rule_sets[0].directory | length>0) and .policy.rule_sets[1].directory==""' "$SBD_REGISTRY"
-    t_run 0 sbd_apply sbd_policy_begin
+    t_run 0 sbd_apply sbd_policy align
 }
 remote_compat() {
     local value='{"type":"remote","tag":null,"url":"https://example.org/a.srs","format":"binary"}'
@@ -46,7 +46,7 @@ remote_compat() {
     t_assert '替换保留显式 HTTP client 和停用的自定义缓存' jq -e '
         .route.rule_set[0].http_client.version==1 and .route.rule_set[0].url=="https://example.org/b.srs" and
         .experimental.cache_file.path=="manual.db" and .experimental.cache_file.enabled!=true' "$SBD_CONFIG"
-    t_run 0 sbd_apply sbd_policy_begin
+    t_run 0 sbd_apply sbd_policy align
 }
 local_contract() {
     t_policy_seed
@@ -59,7 +59,7 @@ local_contract() {
     t_run 0 "$SBD_BINARY" rule-set decompile -o "$CASE_TMP/decoded.json" "$path"
     t_assert '实际规则集内容被核心解析' jq -e '.rules[0].domain_suffix|index("example.com")!=null' "$CASE_TMP/decoded.json"
     t_assert '外部源文件没有被改写' cmp -s "$ROOT/tests/fixtures/rule-set-domains.json" "${path%/*}/source.json"
-    t_run 0 sbd_apply sbd_policy_begin
+    t_run 0 sbd_apply sbd_policy align
 }
 binary_contract() {
     t_policy_seed

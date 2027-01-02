@@ -30,7 +30,7 @@ pin_contract() {
             .[0].outbound.tls | (.certificate_sha256|length)==1 and
             .certificate_sha256==$reg[0].nodes[-1].client.tls.certificate_sha256 and
             (has("insecure")|not) and (has("certificate_public_key_sha256")|not)' <<< "$SBD_OUTBOUND_BATCH"
-        t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.[0].outbound+{tag:"import-"+.[0].protocol}' <<< "$SBD_OUTBOUND_BATCH")"
+        t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.[0].outbound+{tag:"import-"+.[0].protocol}]' <<< "$SBD_OUTBOUND_BATCH")"
     done
     if [[ "$SBD_TEST_VERSION" = 1.15.* ]]; then
         t_entry_save

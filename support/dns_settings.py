@@ -222,7 +222,6 @@ def has_global_resolve_rule(rules):
 def route_only(config, registry, mode):
     if mode not in ("true", "false"):
         raise ValueError("无效的代理目标解析方式")
-    policy.align(config, registry)
     rules = policy.array(config, "route_rules")
     matches = list(global_resolves(rules))
     if len(matches) > 1:
@@ -246,11 +245,9 @@ def route_only(config, registry, mode):
             value["route_only"] = True
         policy.edit(config, registry, {"area": "route_rules", "action": "add",
                     "id": "dns.default.resolve", "value": value, "position": index})
-    return []
 
 
 def switch(config, registry, address):
-    policy.align(config, registry)
     if address == "default":
         raise ValueError("默认 DoH 竞速已移除，请选择具体 DNS 上游")
     chosen, used = [], set()
@@ -266,6 +263,16 @@ def switch(config, registry, address):
         chosen.append((tag, value))
         used.add(tag)
     tags = [tag for tag, _ in chosen]
+    apply_servers(config, registry, chosen, race_rules(tags) if len(tags) > 1 else [])
+
+
+def switch_custom(config, registry, address):
+    chosen = [(f"custom_dns{i:02d}", value) for i, value in enumerate(custom_addresses(address), 1)]
+    apply_servers(config, registry, chosen, custom_rules([tag for tag, _ in chosen]))
+
+
+def apply_servers(config, registry, chosen, rules):
+    tags = [tag for tag, _ in chosen]
     target = tags[0]
     retarget_resolvers(config, set(tags), target)
     dns = config.setdefault("dns", {})
@@ -279,47 +286,17 @@ def switch(config, registry, address):
         policy.edit(config, registry, {
             "area": "dns_servers", "action": "add", "id": tag, "value": dict(value, tag=tag),
         })
-    if len(tags) > 1:
-        for index, rule in enumerate(race_rules(tags)):
-            policy.edit(config, registry, {"area": "dns_rules", "action": "add", "id": f"{RACE_GROUP}.{index}",
-                                          "group": RACE_GROUP, "value": rule})
-        # 显式拨号解析器会绕过 DNS 路由；代理目标先通过原生 resolve 动作解析。
-        if not has_global_resolve_rule(route.get("rules", [])):
-            policy.edit(config, registry, {"area": "route_rules", "action": "add", "id": "dns.default.resolve",
-                                          "value": {"action": "resolve"}, "position": 0})
-    policy.references(config)
-    return []
-
-
-def switch_custom(config, registry, address):
-    selected = custom_addresses(address)
-    policy.align(config, registry)
-    tags = [f"custom_dns{index:02d}" for index in range(1, len(selected) + 1)]
-    target = tags[0]
-    retarget_resolvers(config, set(tags), target)
-    dns = config.setdefault("dns", {})
-    dns["final"] = target
-    route = config.setdefault("route", {})
-    old = route.get("default_domain_resolver")
-    route["default_domain_resolver"] = dict(old, server=target) if isinstance(old, dict) else target
-    clear_area(config, registry, "dns_rules")
-    clear_area(config, registry, "dns_servers")
-    for tag, value in zip(tags, selected):
-        policy.edit(config, registry, {
-            "area": "dns_servers", "action": "add", "id": tag, "value": dict(value, tag=tag),
-        })
-    for index, rule in enumerate(custom_rules(tags)):
+    for index, rule in enumerate(rules):
         policy.edit(config, registry, {
             "area": "dns_rules", "action": "add", "id": f"{RACE_GROUP}.{index}",
             "group": RACE_GROUP, "value": rule,
         })
+    # 显式拨号解析器会绕过 DNS 路由，多上游时先通过原生 resolve 动作解析。
     if len(tags) > 1 and not has_global_resolve_rule(route.get("rules", [])):
         policy.edit(config, registry, {
             "area": "route_rules", "action": "add", "id": "dns.default.resolve",
             "value": {"action": "resolve"}, "position": 0,
         })
-    policy.references(config)
-    return []
 
 
 def preview(config, registry, mode, address):
@@ -330,6 +307,7 @@ def preview(config, registry, mode, address):
     policy.reconcile(candidate, registry)
     change = switch_custom if mode == "custom" else switch
     change(candidate, registry, address)
+    policy.references(candidate)
     # 核心格式化会省略空规则数组。
     if not candidate["dns"].get("rules") and "rules" not in dns:
         candidate["dns"].pop("rules", None)
@@ -394,8 +372,9 @@ def main():
             with open(stage + "/registry.json", encoding="utf-8") as stream:
                 registry = json.load(stream)
             change = {"switch": switch, "switch-custom": switch_custom, "route-only": route_only}[command]
-            removed = change(config, registry, address)
-            result = {"config": config, "registry": registry, "removed": removed}
+            change(config, registry, address)
+            policy.write_stage(stage, registry, config)
+            return 0
         elif command == "preview":
             config_path, registry_path, mode, address = sys.argv[2:6]
             with open(config_path, encoding="utf-8") as stream:

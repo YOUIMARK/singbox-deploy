@@ -203,6 +203,21 @@ rebuild_repeatable() {
     t_assert '重复重建导出稳定' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
     t_assert '重建不产生漂移字段' jq -e --arg id "$id" '.nodes[]|select(.id==$id)|(has("stale") or has("stale_reason") or has("facts_stamp"))|not' "$SBD_REGISTRY"
 }
+cert_registration() {
+    t_seed
+    t_entry_add anytls
+    t_entry_add hysteria2
+    local check='(.tls.certificates|length)==2 and all(.tls.certificates[]; .kind=="self_signed") and
+        ([.tls.certificates[].id]|sort)==([.nodes[].certificate_id]|sort)'
+    t_assert '每套自签材料只登记一次' jq -e "$check" "$SBD_REGISTRY"
+    t_entry_save
+    jq '.tls.certificates += [(.tls.certificates[0] + {id:"cert.old",kind:"import",directory:""})]' \
+        "$SBD_REGISTRY" > "$CASE_TMP/legacy" && cp "$CASE_TMP/legacy" "$SBD_REGISTRY" || exit 1
+    t_run 0 sbd_apply sbd_export_rebuild
+    t_assert '重建清理旧版重复登记且保留原证书 ID' jq -e "$check" "$SBD_REGISTRY"
+    t_assert '创建与重建的导出一致' sbd_tree_compare "$ENTRY_SAVED/exports" "$SBD_EXPORTS"
+}
+
 cert_content_rotation() {
     t_seed
     t_entry_add anytls
@@ -348,6 +363,7 @@ state_failure() {
     t_unchanged
     t_assert '失败回收新证书' test -z "$(find "$SBD_CERT_DIR" -mindepth 1 -maxdepth 1 -type d)"
 }
+t_case '自签证书创建与重建不重复登记' cert_registration
 t_case '改名/认证/对外地址统一重建且稳定 ID 不变' edit_identity
 t_case '手工改配置后仍可编辑节点' edit_after_manual_change
 t_case '定点节点编辑保留合法自定义配置' preserve_custom

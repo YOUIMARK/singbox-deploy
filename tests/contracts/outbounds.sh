@@ -31,7 +31,7 @@ hy2_example_contract() {
         .server_ports==["10011:10080"]
     ' "$CASE_TMP/output"
     final=$(jq -r '.route.final' "$SBD_CONFIG") || exit 1
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert '出口已追加且保留 direct' jq -e '
         .outbounds[0].tag=="direct" and
@@ -118,7 +118,7 @@ vless_contract() {
         (has("transport")|not) and
         (has("spx")|not) and (has("pqv")|not))
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'VLESS Reality 进入配置' jq -e '.outbounds[-1].tag=="VLESS-R" and .outbounds[-1].tls.reality.enabled' "$SBD_CONFIG"
 
@@ -146,7 +146,7 @@ vmess_contract() {
         .transport.type=="ws" and .transport.path=="/ws" and
         .transport.headers.Host=="cdn.example.com")
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'VMess 进入配置' jq -e '.outbounds[-1].tag=="VMess-Test"' "$SBD_CONFIG"
 
@@ -173,7 +173,7 @@ gecko_contract() {
         .outbound.obfs.min_packet_size==600 and
         .outbound.obfs.max_packet_size==1300
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_run 1 parse_link 'hysteria2://gecko-secret@example.com:443?sni=example.com&obfs=gecko&obfs-password=gecko-pass&minPacketSize=1400&maxPacketSize=1300#Bad'
     t_contains "$CASE_TMP/output" '最小包长不能大于最大包长'
@@ -189,7 +189,7 @@ ss_anytls_contract() {
         .outbound | .type=="shadowsocks" and .method=="aes-256-gcm" and
         .password=="ss-secret" and .server=="example.com" and .server_port==8388
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
 
     key=$(openssl rand -base64 32) || exit 1
@@ -199,12 +199,12 @@ ss_anytls_contract() {
 
     t_run 0 parse_link 'anytls://anytls-secret@example.com:443?sni=example.com&insecure=1&pcs=&vcn=&unknown-empty=#AnyTLS'
     t_assert 'AnyTLS TLS 映射且空字段忽略' jq -e '.outbound.type=="anytls" and .outbound.tls.enabled and .outbound.tls.insecure' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
 
     t_run 0 parse_link "anytls://anytls-secret@example.com:443?security=reality&sni=www.example.com&fp=chrome&pbk=$REALITY_PBK&sid=ab12#AnyReality"
     t_assert 'AnyTLS Reality 映射' jq -e '.outbound.type=="anytls" and .outbound.tls.reality.enabled and .outbound.tls.utls.fingerprint=="chrome"' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'Shadowsocks/AnyTLS 出口均进入配置' jq -e '
         ([.outbounds[].tag] | index("SS") != null) and
@@ -221,7 +221,7 @@ socks_contract() {
         .server=="example.com" and .server_port==1080 and
         .username=="alice@corp" and .password=="p@ss:word"
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
 
     t_run 0 parse_link 'socks://example.com:1080#SOCKS-NoAuth'
@@ -230,7 +230,7 @@ socks_contract() {
         (has("username") | not) and
         (has("password") | not)
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'SOCKS 出口进入配置' jq -e '
         ([.outbounds[].tag] | index("SOCKS-Auth") != null) and
@@ -250,7 +250,7 @@ socks_link_contract() {
     t_assert 'SOCKS 单段认证串的编码冒号整体作为用户名' jq -e '
         .outbound | .username=="a:b" and (.password|not)
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_run 0 parse_link 'socks5://user%3Apass@socks.example.com:1080#SOCKS-EncSep'
     t_assert 'SOCKS 无字面冒号时不拆分编码冒号' jq -e '
@@ -529,7 +529,7 @@ v2rayn_formats_contract() {
         .outbound.transport.type=="httpupgrade" and
         .outbound.tls.server_name=="cdn.example.com"
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'HTTPUpgrade 出口进入配置' jq -e '
         .outbounds[-1].tag=="VMess-HU" and
@@ -542,7 +542,7 @@ v2rayn_formats_contract() {
         .outbound.transport.host=="cdn.example.com" and
         .outbound.transport.path=="/h2"
     ' "$CASE_TMP/output"
-    t_run 0 sbd_apply sbd_outbound_add "$(jq -c '.outbound + {tag:.tag}' "$CASE_TMP/output")"
+    t_run 0 sbd_apply sbd_outbound_add_many "$(jq -c '[.outbound + {tag:.tag}]' "$CASE_TMP/output")"
     t_run 0 sbd_check_config
     t_assert 'HTTP/2 出口进入配置' jq -e '
         .outbounds[-1].tag=="VLESS-H2" and

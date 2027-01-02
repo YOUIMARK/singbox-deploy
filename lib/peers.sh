@@ -12,7 +12,7 @@ sbd_peer_cloudflared_route() {
             'any(.policy.route_rules[]?; .id==$id and .group==$id and .expected.inbound==$tag and (.expected.action//"route")=="route" and .expected.outbound=="direct" and ((.expected|keys)-["action","inbound","outbound"]|length)==0)' \
             "$stage/registry.json" >/dev/null; then
             request=$(jq -n --arg id "$id" '{area:"route_rules",action:"delete",id:$id,value:{}}') || return 1
-            sbd_policy_bundle "$stage" edit "$request" || return 1
+            sbd_policy "$stage" edit "$request" || return 1
         fi
         return 0
     fi
@@ -34,27 +34,26 @@ sbd_peer_cloudflared_route() {
         # 恢复默认规则会把私网拒绝提前；移动原托管例外并保留规则 ID。
         if (( owned > index )); then
             request=$(jq -n --arg id "$id" --argjson position "$index" '{area:"route_rules",action:"move",id:$id,position:$position}') || return 1
-            sbd_policy_bundle "$stage" edit "$request" || return 1
+            sbd_policy "$stage" edit "$request" || return 1
         fi
         return 0
     fi
     request=$(jq -n --arg id "$id" --arg tag "$tag" --argjson position "$index" \
         '{area:"route_rules",action:"add",id:$id,position:$position,value:{inbound:$tag,action:"route",outbound:"direct"},group:$id}') || return 1
-    sbd_policy_bundle "$stage" edit "$request"
+    sbd_policy "$stage" edit "$request"
 }
 
 sbd_peer_change() {
     local stage="$1" area="$2" action="$3" tag="$4" value="${5:-}" kind old request port exclude=''
     case "$area" in endpoints|connectors) ;; *) _error '未知连接对象区域'; return 1 ;; esac
     sbd_tls_tag "$tag" || return 1
-    sbd_policy_begin "$stage" || return 1
     if [[ "$action" != add ]]; then
         old=$(jq -ce --arg area "$area" --arg tag "$tag" '.policy[$area][]? | select(.id==$tag) | .expected' "$stage/registry.json") || { _error '此连接对象未托管，不自动接管'; return 1; }
         exclude="$tag"
         kind=$(jq -r '.type' <<< "$old") || return 1
     fi
     if [[ "$action" = on_demand ]]; then
-        sbd_core_supports on_demand || { _error '当前核心不支持 WireGuard 按需连接'; return 1; }
+        sbd_core_supports on_demand "$stage/schema.json" || { _error '当前核心不支持 WireGuard 按需连接'; return 1; }
         [[ "$area:$kind" = endpoints:wireguard && ( "$value" = true || "$value" = false ) ]] || { _error '按需连接参数无效'; return 1; }
         value=$(jq --argjson enable "$value" 'if $enable then .on_demand=true else del(.on_demand) end' <<< "$old") || return 1
         action=replace
@@ -77,7 +76,7 @@ sbd_peer_change() {
     if [[ "$area" = connectors && "$kind" = cloudflared && "$action" = delete ]]; then
         sbd_peer_cloudflared_route "$stage" "$tag" "$action" || return 1
     fi
-    sbd_policy_bundle "$stage" edit "$request" || return 1
+    sbd_policy "$stage" edit "$request" || return 1
     if [[ "$area" = connectors && "$kind" = cloudflared && "$action" != delete ]]; then
         sbd_peer_cloudflared_route "$stage" "$tag" "$action" || return 1
     fi

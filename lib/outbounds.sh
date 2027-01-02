@@ -75,45 +75,26 @@ sbd_outbound_accept_tag() {
 }
 
 sbd_outbound_add_many() {
-    local stage="$1" request="$2" tag content record
-    record=$(jq -c '{outbounds: .}' <<< "$request") || { _error '候选出口请求无效'; return 1; }
-    sbd_record_write "$stage/outbound-request.json" "$record" || return 1
-    jq -e '
-        (.outbounds | type == "array" and length > 0 and all(.[];
-            (.tag | type == "string" and length > 0) and
-            (.type | type == "string" and length > 0) and
-            (.server | type == "string" and length > 0) and
-            (.server_port | type == "number")
-        )) and
-        (([.outbounds[].tag] | length) == ([.outbounds[].tag] | unique | length))
-    ' "$stage/outbound-request.json" >/dev/null || {
-        _error '候选出口请求无效或 tag 重复'
-        return 1
-    }
-    jq -e '(.outbounds // []) | type == "array"' "$stage/config.json" >/dev/null || {
-        _error '当前配置的 outbounds 不是数组，不能追加出口'
-        return 1
-    }
+    local stage="$1" request="$2" tags tag content
+    tags=$(jq -ser '
+        select(length==1) | .[0] | select(type=="array" and length>0 and all(.[];
+            (.tag | type=="string" and length>0 and (test("[[:cntrl:]]")|not)) and
+            (.type | type=="string" and length>0) and
+            (.server | type=="string" and length>0) and (.server_port | type=="number"))) |
+        map(.tag) | select(length==(unique|length)) | .[]
+    ' <<< "$request") || { _error '候选出口请求无效或 tag 重复'; return 1; }
     while IFS= read -r tag; do
         sbd_outbound_tag "$tag" || return 1
         [[ "$tag" != direct ]] || { _error 'direct 是保留出口 tag'; return 1; }
-        if sbd_outbound_tag_exists "$stage/config.json" "$tag"; then
-            _error "出口 tag 已存在: $tag"
-            return 1
-        fi
-    done < <(jq -r '.outbounds[].tag' "$stage/outbound-request.json")
-    content=$(jq --slurpfile request "$stage/outbound-request.json" \
-        '.outbounds = ((.outbounds // []) + $request[0].outbounds)' "$stage/config.json") || {
-        _error '追加出口失败'
-        return 1
-    }
+    done <<< "$tags"
+    content=$(jq --slurpfile batch <(printf '%s' "$request") '
+        if ((.outbounds // [])|type)!="array" then error("当前配置的 outbounds 不是数组，不能追加出口") else . end |
+        [.inbounds[]?, .outbounds[]?, .endpoints[]?, .dns.servers[]? | objects | .tag] as $used |
+        [$batch[0][] | .tag | select(. as $tag | $used | index($tag))] as $conflicts |
+        if ($conflicts|length)>0 then error("出口 tag 已存在: \($conflicts[0])")
+        else .outbounds += $batch[0] end
+    ' "$stage/config.json") || return 1
     sbd_record_write "$stage/config.json" "$content"
-}
-
-sbd_outbound_add() {
-    local stage="$1" outbound="$2" request
-    request=$(jq -c '[.]' <<< "$outbound") || { _error '候选出口无效'; return 1; }
-    sbd_outbound_add_many "$stage" "$request"
 }
 
 sbd_outbound_read_tag() {

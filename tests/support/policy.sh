@@ -3,6 +3,14 @@
 # shellcheck disable=SC2034
 . "$(dirname -- "${BASH_SOURCE[0]}")/entries.sh"
 
+t_resolver_server() {
+    local stage="$1" action="$2" tag="$3" value="${4:-}" request
+    sbd_tls_tag "$tag" || return 1
+    [[ -n "$value" ]] || value='{}'
+    request=$(jq -n --arg action "$action" --arg tag "$tag" --argjson value "$value" '{area:"dns_servers",action:$action,id:$tag,value:$value}') || { _error 'DNS 上游请求无效'; return 1; }
+    sbd_policy_edit "$stage" "$request"
+}
+
 t_policy_seed() {
     t_seed
     cp "$ROOT/tests/fixtures/base-system.json" "$SBD_CONFIG" || exit 1
@@ -22,7 +30,7 @@ t_policy_id() { jq -er --arg area "$1" '.policy[$area][-1].id' "$SBD_REGISTRY"; 
 t_policy_udp() {
     local tag="${1:-upstream}" value
     value=$(jq -n --arg tag "$tag" '{type:"udp",tag:$tag,server:"192.0.2.53",server_port:53}') || exit 1
-    t_run 0 sbd_apply sbd_resolver_server add "$tag" "$value"
+    t_run 0 sbd_apply t_resolver_server add "$tag" "$value"
 }
 
 t_policy_http() {

@@ -1,38 +1,18 @@
 #!/usr/bin/env bash
 
-sbd_policy_begin() {
-    python3 -I "$SBD_APP/support/policy_records.py" align "$1" || { _error '策略登记与配置不一致，取消变更'; return 1; }
-}
-
-# reconcile 和 sync 只更新登记，保留核心已经格式化的配置原文。
-sbd_policy_reconcile() {
-    local stage="$1" content
-    content=$(python3 -I "$SBD_APP/support/policy_records.py" "${2:-reconcile}" "$stage") || return 1
-    content=$(jq -c .registry <<< "$content") || return 1
-    sbd_record_write "$stage/registry.json" "$content"
-}
-
-sbd_policy_bundle() {
-    local stage="$1" command="$2" request="${3:-}" content
-    content=$(printf '%s' "$request" | python3 -I "$SBD_APP/support/policy_records.py" "$command" "$stage") || return 1
-    sbd_record_write "$stage/policy-bundle.json" "$content" || return 1
-    content=$(jq -c '.config' "$stage/policy-bundle.json") || return 1
-    sbd_record_write "$stage/config.json" "$content" || return 1
-    content=$(jq -c '.registry' "$stage/policy-bundle.json") || return 1
-    sbd_record_write "$stage/registry.json" "$content"
+sbd_policy() {
+    python3 -I "$SBD_APP/support/policy_records.py" "$2" "$1" <<< "${3:-}"
 }
 
 sbd_policy_finish() {
-    sbd_prepare_config "$1" || return 1
-    python3 -I "$SBD_APP/support/policy_records.py" refs "$1" || return 1
-    sbd_policy_reconcile "$1" sync || return 1
+    sbd_format_config "$1" "$1/schema.json" || return 1
+    sbd_policy "$1" sync || return 1
     cp -- "$1/config.json" "$1/checked.json"
 }
 
 sbd_policy_edit() {
     local stage="$1" request="$2"
-    sbd_policy_begin "$stage" || return 1
-    sbd_policy_bundle "$stage" edit "$request" || return 1
+    sbd_policy "$stage" edit "$request" || return 1
     sbd_policy_finish "$stage"
 }
 
@@ -131,7 +111,7 @@ sbd_rule_sets_change() {
     done
     request=$(jq -ce --arg action "$action" --arg cache "$SBD_ASSET_DIR/cache.db" '
         {action:$action,cache:$cache,entries:.}' <<< "$entries") || return 1
-    sbd_policy_bundle "$stage" rule-sets "$request"
+    sbd_policy "$stage" rule-sets "$request"
 }
 
 sbd_rule_set_tag_valid() {
@@ -148,7 +128,6 @@ sbd_rule_set_tag() {
 sbd_rule_set() {
     local stage="$1" action="$2" tag="$3" value="${4:-}" origin="${5:-}" old='' entries
     sbd_rule_set_tag "$tag" || return 1
-    sbd_policy_begin "$stage" || return 1
     if [[ "$action" != add ]]; then
         old=$(jq -er --arg tag "$tag" '.policy.rule_sets[]? | select(.id==$tag) | .directory // ""' "$stage/registry.json") || { _error '此规则集未托管'; return 1; }
     fi
@@ -169,7 +148,6 @@ sbd_rule_set() {
 }
 
 sbd_rule_sets_add() {
-    sbd_policy_begin "$1" || return 1
     sbd_rule_sets_change "$1" add "$2" || return 1
     sbd_policy_finish "$1"
 }
@@ -605,7 +583,6 @@ sbd_route_defaults() {
     sets=$(jq -c '.route.rule_set // []' "$SBD_APP/presets/base.json") || { _error '读取默认规则集失败'; return 1; }
     jq -e 'type=="array" and length>0' <<< "$defaults" >/dev/null || { _error '默认路由规则缺失'; return 1; }
     jq -e 'type=="array"' <<< "$sets" >/dev/null || { _error '默认规则集无效'; return 1; }
-    sbd_policy_begin "$stage" || return 1
     if [[ "$(jq 'length' <<< "$sets")" != 0 ]]; then
         content=$(jq --argjson sets "$sets" '
             (.route.rule_set // []) as $old
@@ -618,11 +595,9 @@ sbd_route_defaults() {
                 '.experimental.cache_file={enabled:true,path:$path}' <<< "$content") || { _error '启用规则集缓存失败'; return 1; }
         fi
         sbd_record_write "$stage/config.json" "$content" || return 1
-        sbd_policy_reconcile "$stage" || return 1
+        sbd_policy "$stage" reconcile || return 1
     fi
-    content=$(python3 -I "$SBD_APP/support/policy_records.py" defaults "$stage" "$defaults") || { _error '补齐默认路由规则失败'; return 1; }
-    sbd_record_write "$stage/config.json" "$(jq -c '.config' <<< "$content")" || return 1
-    sbd_record_write "$stage/registry.json" "$(jq -c '.registry' <<< "$content")" || return 1
+    sbd_policy "$stage" defaults "$defaults" || { _error '补齐默认路由规则失败'; return 1; }
     tags=$(jq -r '.policy.connectors[]? | select(.expected.type=="cloudflared") | .id' "$stage/registry.json") || return 1
     while IFS= read -r tag; do
         [[ -z "$tag" ]] || sbd_peer_cloudflared_route "$stage" "$tag" add || return 1

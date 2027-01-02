@@ -554,6 +554,15 @@ def dns_order(rules):
                 untagged = True
 
 
+def write_stage(stage, registry, config=None):
+    """只写本次事务的暂存文件。同步登记时保留核心格式化的配置原文。"""
+    for name, value in (("registry", registry), ("config", config)):
+        if value is not None:
+            with open(f"{stage}/{name}.json", "w", encoding="utf-8") as stream:
+                json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                stream.write("\n")
+
+
 def main():
     try:
         command, stage = sys.argv[1:3]
@@ -575,9 +584,7 @@ def main():
             return 0
         if command == "defaults":
             prepend_defaults(config, registry, json.loads(request_data()))
-            print(json.dumps({"config": config, "registry": registry}, ensure_ascii=False))
-            return 0
-        if command == "edit":
+        elif command == "edit":
             edit(config, registry, json.loads(request_data()))
         elif command == "rule-sets":
             edit_rule_sets(config, registry, json.loads(request_data()))
@@ -586,10 +593,11 @@ def main():
         elif command == "reconcile":
             reconcile(config, registry)
         elif command == "sync":
+            references(config)
             align(config, registry, sync=True)
         else:
             raise ValueError("未知策略记录操作")
-        print(json.dumps({"config": config, "registry": registry}, ensure_ascii=False))
+        write_stage(stage, registry, None if command in ("reconcile", "sync") else config)
         return 0
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as error:
         message = str(error) if type(error) is ValueError and not isinstance(error, json.JSONDecodeError) else type(error).__name__

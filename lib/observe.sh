@@ -57,7 +57,6 @@ sbd_time_change() {
         disable) content=$(jq '.ntp=((.ntp // {}) + {enabled:false,write_to_system:false})' "$stage/config.json") || return 1 ;;
         *) _error '未知 NTP 操作'; return 1 ;;
     esac
-    sbd_policy_begin "$stage" || return 1
     sbd_record_write "$stage/config.json" "$content" || return 1
     sbd_policy_finish "$stage"
 }

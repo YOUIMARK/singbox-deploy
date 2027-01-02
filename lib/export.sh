@@ -268,10 +268,10 @@ sbd_export_collect() {
     done <<< "$ids"
 }
 
-# 不指定目标时全部重建，指定 ID 时仅同步该节点，删除后用 --prune 只保留剩余导出。
+# 不指定目标时全部重建，指定 ID 时直接导出已生成的节点，删除后用 --prune 只保留剩余导出。
 sbd_export_rebuild() {
-    local stage="$1" target="${2:-}" next="$1/exports-next" work="$1/export-work"
-    local id ids name content uri node="$1/sync-node.json"
+    local stage="$1" target="${2:-}" next="$1/exports" work="$1/export-work" old="$1/../before/exports"
+    local id ids name content uri node="$1/entry-node.json"
     ids=$(sbd_export_metadata_check "$stage/registry.json") || return 1
     if [[ -n "$target" && "$target" != --prune ]]; then
         jq -e --arg id "$target" 'any(.nodes[];.id==$id)' "$stage/registry.json" >/dev/null ||
@@ -279,31 +279,34 @@ sbd_export_rebuild() {
     fi
     mkdir -m 700 -- "$next" "$work" || { _error '创建导出候选失败'; return 1; }
     if [[ "$target" = --prune ]]; then
-        sbd_export_keep "$stage/exports/schema.json" "$next" || return 1
+        sbd_export_keep "$old/schema.json" "$next" || return 1
     fi
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
         if [[ -n "$target" && "$target" != "$id" ]]; then
-            sbd_export_keep "$stage/exports/$id.json" "$next" || return 1
-            sbd_export_keep "$stage/exports/$id.txt" "$next" || return 1
+            sbd_export_keep "$old/$id.json" "$next" || return 1
+            sbd_export_keep "$old/$id.txt" "$next" || return 1
             continue
         fi
-        sbd_entry_sync "$stage" "$id" || return 1
+        if [[ -z "$target" ]]; then
+            sbd_entry_lookup "$stage" "$id" && sbd_entry_sync "$stage" "$id" || return 1
+        fi
         name=$(jq -er '.name' "$node") || return 1
         content=$(jq '{log:{level:"warn"},dns:{servers:[{type:"local",tag:"system"}],final:"system"},
             outbounds:[.client + {tag:.id}],route:{final:.id,default_domain_resolver:"system"}}' "$node") || return 1
         sbd_record_write "$work/config.json" "$content" || return 1
-        sbd_prepare_config "$work" || { _error "客户端配置检查失败: $id"; return 1; }
+        sbd_format_config "$work" "$stage/schema.json" || { _error "客户端配置检查失败: $id"; return 1; }
         uri=$(sbd_share_build "$node") || return 1
         sbd_export_uri_valid "$uri" || { _error '分享适配器没有生成单行 URI，保留旧输出'; return 1; }
-        if ! cp -- "$work/config.json" "$next/$id.json" || ! cp -- "$work/schema.json" "$next/schema.json" ||
+        if ! cp -- "$work/config.json" "$next/$id.json" ||
             ! printf '%s\n' "$uri" > "$next/$id.txt"; then
             _error "写入节点导出失败: $name"; return 1
         fi
     done <<< "$ids"
     sbd_export_collect "$next" "$ids" available > "$next/links.txt" || { _error '重建分享清单失败'; return 1; }
-    rm -rf -- "$stage/exports" || { _error '替换暂存导出失败'; return 1; }
-    mv -- "$next" "$stage/exports" || { _error '发布暂存导出失败'; return 1; }
+    if [[ -s "$work/config.json" ]]; then
+        cp -- "$stage/schema.json" "$next/schema.json" || { _error '复制客户端 Schema 失败'; return 1; }
+    fi
 }
 
 sbd_export_links() {

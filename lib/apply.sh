@@ -114,6 +114,15 @@ sbd_work_remove() {
 }
 
 # 事务记录只有在格式、阶段、资源存在性与恢复副本都一致时才可信；任何不一致都保留现场。
+sbd_journal_resources() {
+    local keys
+    keys=$(sbd_resources "$2") || return 1
+    jq -er --arg keys "$keys" '
+        ($keys | split("\n")[]) as $key | .present[$key] as $had |
+        if ($had|type)=="boolean" then "\($key) \($had)" else error("事务存在性记录无效") end
+    ' "$1/journal.json"
+}
+
 sbd_journal_valid() {
     local dir="$1" key had kind keys copy
     if [[ -L "$dir" ]] || ! kind=$(jq -ser 'select(length==1) | .[0] | select(
@@ -124,14 +133,12 @@ sbd_journal_valid() {
         _error '事务记录损坏，已保留现场'; return 1
     fi
     sbd_material_journal_valid "$dir/journal.json" || return 1
-    keys=$(sbd_resources "$kind") || return 1
+    keys=$(sbd_journal_resources "$dir" "$kind") || return 1
     if [[ "$kind" = engine ]]; then
         jq -e '(.backend=="systemd" or .backend=="openrc") and (.enabled=="enabled" or .enabled=="disabled")' "$dir/journal.json" >/dev/null || { _error '核心事务后端或自启事实无效'; return 1; }
     fi
-    for key in $keys; do
+    while read -r key had <&3; do
         copy="$dir/before/$key"
-        had=$(jq -er --arg key "$key" '.present[$key] | select(type=="boolean") | tostring' "$dir/journal.json") ||
-            { _error '事务存在性记录无效'; return 1; }
         if [[ "$had" = false ]]; then
             [[ ! -e "$copy" && ! -L "$copy" ]] || { _error "存在性记录与恢复副本冲突: $key"; return 1; }
         elif [[ "$key" = exports || "$key" = app || "$key" = engine ]]; then
@@ -143,7 +150,7 @@ sbd_journal_valid() {
         else
             sbd_object "$copy" || { _error "恢复副本缺失或损坏: $key"; return 1; }
         fi
-    done
+    done 3<<< "$keys"
 }
 
 sbd_snapshot() {
@@ -192,13 +199,11 @@ sbd_directory_replace() {
     mv -- "$dir" "$target" || { _error "目录发布失败: $key"; return 1; }
 }
 
-sbd_exports_replace() { sbd_directory_replace "$1" exports; }
-
+# 两个持锁入口均已完整核验恢复源，恢复时按日志顺序处理资源。
 sbd_restore_snapshot() {
     local dir="$1" key path had runtime kind keys tmp backend enabled mode
-    sbd_journal_valid "$dir" || return 1
     kind=$(jq -r '.kind' "$dir/journal.json") || return 1
-    keys=$(sbd_resources "$kind") || return 1
+    keys=$(sbd_journal_resources "$dir" "$kind") || return 1
     if [[ "$kind" = engine ]]; then
         backend=$(jq -r '.backend' "$dir/journal.json") || return 1
         [[ "$backend" = "$(sbd_backend)" ]] || { _error '服务后端变化，不能自动恢复'; return 1; }
@@ -206,9 +211,8 @@ sbd_restore_snapshot() {
         enabled=$(jq -r '.enabled' "$dir/journal.json") || return 1
         sbd_service_set_enabled disabled || return 1
     fi
-    for key in $keys; do
+    while read -r key had <&3; do
         path=$(sbd_resource_path "$key") || return 1
-        had=$(jq -r --arg key "$key" '.present[$key]' "$dir/journal.json") || return 1
         if [[ "$had" = true ]]; then
             if [[ "$key" = exports || "$key" = app || "$key" = engine ]]; then
                 # 上次发布失败留下的候选可删除，恢复副本本身始终保留。
@@ -234,7 +238,7 @@ sbd_restore_snapshot() {
                 *) rm -f -- "$path" || { _error "移除本次新增资源失败: $key"; return 1; } ;;
             esac
         fi
-    done
+    done 3<<< "$keys"
     runtime=$(jq -r '.runtime' "$dir/journal.json") || return 1
     if [[ "$kind" = engine ]]; then
         sbd_service_reload || return 1
@@ -316,7 +320,7 @@ sbd_apply_signal() {
 sbd_apply_locked() {
     local callback="$1"; shift
     local dir="$SBD_WORK/active" stage="$SBD_WORK/active/after" runtime key revision version core content
-    local config_changed=true compared=0
+    local config_changed=true compared target
     sbd_directories || return 1
     sbd_recover_locked || return 1
     runtime=$(sbd_service_state) || return 1
@@ -333,39 +337,42 @@ sbd_apply_locked() {
     else
         printf '{"format":1,"nodes":[]}\n' > "$stage/registry.json" || { _error '暂存 registry 失败'; sbd_work_remove "$dir"; return 1; }
     fi
-    cp -a -- "$SBD_EXPORTS" "$stage/exports" || { _error '暂存导出失败'; sbd_work_remove "$dir"; return 1; }
     sbd_records_check "$stage" || { sbd_work_remove "$dir"; return 1; }
     revision=$(jq -r '.revision' "$stage/state.json") || { _error '读取旧修订号失败'; sbd_work_remove "$dir"; return 1; }
     revision=$(sbd_integer "$revision" 0 999999998) || { _error '旧修订号无效'; sbd_work_remove "$dir"; return 1; }
     # 提前登记恢复源，使候选使用的独立材料也能在中断后回收；活跃配置尚未改变。
     sbd_snapshot "$dir" "$runtime" || { _error '快照失败，未替换活跃事实；保留现场'; return 1; }
     # 策略编辑已校验过格式化结果。重新附加用户或后续步骤改了配置时再校验。
-    if ! ( sbd_users_stage strip "$stage" && sbd_policy_reconcile "$stage" &&
+    if ! sbd_prepare_schema "$stage" ||
+        ! ( sbd_users_stage strip "$stage" && sbd_policy "$stage" reconcile &&
             "$callback" "$stage" "$@" && sbd_users_stage attach "$stage" ) ||
         ! sbd_records_check "$stage" ||
-        ! { cmp -s -- "$stage/checked.json" "$stage/config.json" || sbd_prepare_config "$stage"; }; then
+        ! { cmp -s -- "$stage/checked.json" "$stage/config.json" || sbd_format_config "$stage" "$stage/schema.json"; }; then
         _error '候选生成或校验失败，活跃事实未变更'
         sbd_material_cleanup "$dir/journal.json" created_materials || return 1
         sbd_work_remove "$dir"
         return 1
     fi
-    if [[ -f "$dir/before/config" ]]; then
-        cmp -s -- "$stage/config.json" "$dir/before/config" || compared=$?
-        case "$compared" in
-            0) config_changed=false ;;
-            1) ;;
-            *)
-                _error '无法比较新旧配置，取消提交'
-                sbd_material_cleanup "$dir/journal.json" created_materials || return 1
-                sbd_work_remove "$dir"
-                return 1
-                ;;
-        esac
-    fi
     for key in schema config registry; do
-        sbd_atomic_file "$stage/$key.json" "$(sbd_resource_path "$key")" || { sbd_apply_abort; return 1; }
+        target=$(sbd_resource_path "$key") || { sbd_apply_abort; return 1; }
+        if [[ -f "$target" && ! -L "$target" ]]; then
+            compared=0
+            cmp -s -- "$stage/$key.json" "$target" || compared=$?
+            if (( compared == 0 )); then
+                [[ "$key" != config ]] || config_changed=false
+                chmod 600 -- "$target" || { sbd_apply_abort; return 1; }
+                continue
+            elif (( compared > 1 )); then
+                _error "无法比较新旧文件: $key"
+                sbd_apply_abort
+                return 1
+            fi
+        fi
+        sbd_atomic_file "$stage/$key.json" "$target" || { sbd_apply_abort; return 1; }
     done
-    sbd_exports_replace "$stage/exports" || { sbd_apply_abort; return 1; }
+    if [[ -d "$stage/exports" ]]; then
+        sbd_directory_replace "$stage/exports" exports || { sbd_apply_abort; return 1; }
+    fi
     if [[ "$runtime" = running && "$config_changed" = true ]]; then
         sbd_service_restore running || { sbd_apply_abort; return 1; }
     fi
